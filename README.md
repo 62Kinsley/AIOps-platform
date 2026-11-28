@@ -13,6 +13,9 @@ seven read-only tools to investigate one case ([below](#phase-2--mcp-servers)).
 **Evaluation:** `aiops-eval` scores any RCA method the way RCAEval does, with a fixed
 dev/test split and two baselines that need no LLM ([below](#evaluation-and-baselines)).
 
+**RCA agent:** an LLM agent that investigates each case through the seven tools only,
+run on Claude Code's headless mode ([below](#rca-agent)).
+
 ## Quickstart
 
 ```bash
@@ -273,6 +276,50 @@ What the numbers say:
 **Tests.** `tests/test_evaluation.py` covers RCAEval's scoring rules, the split, the
 runner's resume and error handling, label isolation of the method side, and the command
 line on the synthetic mirror.
+
+## RCA agent
+
+`aiops-eval run agent` investigates each case with an LLM that has only the seven MCP
+tools. It runs on Claude Code's headless mode (`claude -p`), so all it needs is a Claude
+Code login (a claude.ai subscription or an API key).
+
+```bash
+uv run aiops-eval run agent --split dev --limit 2 --jobs 2   # 2 dev cases per dataset
+uv run aiops-eval run agent --model claude-sonnet-5-5 --effort low --split dev
+```
+
+Each case gets a fresh `claude -p` process in an empty temporary directory:
+
+- `--tools ""` gives it no built-in tools: no file reading, shell or web access.
+- `--strict-mcp-config` loads only our two MCP servers, none of the account's connectors.
+- `--restricted` loads no user, project or local settings, so no hooks or plugins.
+- `--permission-mode dontAsk` denies every tool that isn't pre-approved.
+
+Afterwards the session's transcript is checked. The session must have had exactly the seven
+tools, plus `StructuredOutput`, which `--json-schema` adds to hand in the answer. It must
+also have run the requested model and called no other tool. Otherwise the case fails.
+The answer follows a JSON schema: up to five services, each with the metric that shows the
+fault, the fault type, and the evidence. Transcripts are kept in `runs/<name>/transcripts/`
+for error analysis. The run name includes the model and effort
+(`agent-opus-5-5-medium`), and the run's parameters include a hash of the prompt, so a run
+cannot be resumed with a changed prompt.
+
+**First trial.** This was 18 dev cases, 2 per dataset, on Opus 5.5 at medium effort, with
+the first, untuned prompt.
+
+- **Service.** AC@1 was 1.00 (18/18); the anomaly baseline scored 0.72 on the same cases.
+  The agent got all 5 of the baseline's misses right: four RE3 cases where callers' error
+  counts outrank the faulty service, and an RE1-TT disk fault.
+- **Fault type.** It was right in 12 of 18 cases (fine Avg@5 0.58). Socket, disk and loss
+  faults were often called CPU.
+- **Cost.** A case took 3.3 tool calls and 14 s on average. Claude Code's estimate at API
+  prices was $0.11 per case.
+
+18 cases are too few for a reliable number; the test split is the real measure.
+
+**Tests.** `tests/test_agent.py` runs the agent against a fake `claude` CLI. It checks the
+command line and its isolation flags, the empty working directory, the transcript checks,
+and a run through the evaluator.
 
 ## Troubleshooting
 

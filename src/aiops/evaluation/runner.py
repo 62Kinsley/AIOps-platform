@@ -13,8 +13,10 @@ recorded with the error, scored as a miss, and tried again on the next run.
 from __future__ import annotations
 
 import json
+import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -50,13 +52,14 @@ class Method(Protocol):
 
 
 def run_method(method: Method, cases: Mapping[str, Iterable[str]], layout: DataLayout,
-               run_dir: str | Path, *, fresh: bool = False,
+               run_dir: str | Path, *, fresh: bool = False, jobs: int = 1,
                progress: Callable[[str, str | None], None] | None = None) -> pd.DataFrame:
     """Run ``method`` on ``cases`` (dataset -> case ids) and return all of the run's predictions.
 
     Cases already predicted in ``run_dir`` without an error are skipped, unless
     ``fresh``. A run directory belongs to one method configuration: resuming it
-    with other ``params`` raises ``ValueError``.
+    with other ``params`` raises ``ValueError``. With ``jobs`` > 1, that many
+    cases run at once (``method.rank`` must then be thread-safe).
     """
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -80,31 +83,45 @@ def run_method(method: Method, cases: Mapping[str, Iterable[str]], layout: DataL
         if not pred_path.read_bytes().endswith(b"\n"):  # a write cut short by an interrupt
             with pred_path.open("a") as out:
                 out.write("\n")
+    pending = []
+    for dataset, case_ids in cases.items():
+        blind = BlindDataset.open(dataset, layout)
+        pending += [(blind, case_id) for case_id in case_ids if case_id not in done]
+    lock = threading.Lock()
     with pred_path.open("a") as out:
-        for dataset, case_ids in cases.items():
-            blind = BlindDataset.open(dataset, layout)
-            for case_id in case_ids:
-                if case_id in done:
-                    continue
-                started = time.perf_counter()
-                try:
-                    prediction, error = method.rank(blind[case_id]), None
-                except Exception as exc:  # one failing case must not end a long run
-                    prediction, error = Prediction(services=[]), f"{type(exc).__name__}: {exc}"
-                record = {
-                    "case_id": case_id,
-                    "dataset": blind.dataset,
-                    "services": [str(s) for s in prediction.services][:KEEP],
-                    "indicators": [str(s) for s in prediction.indicators][:KEEP],
-                    "seconds": round(time.perf_counter() - started, 3),
-                    "error": error,
-                    "info": prediction.info,
-                }
-                out.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        def record(item: tuple[BlindDataset, str]) -> None:
+            entry = _run_case(method, *item)
+            with lock:
+                out.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
                 out.flush()
                 if progress:
-                    progress(case_id, error)
+                    progress(entry["case_id"], entry["error"])
+
+        if jobs <= 1:
+            for item in pending:
+                record(item)
+        else:
+            with ThreadPoolExecutor(max_workers=jobs) as pool:
+                for future in [pool.submit(record, item) for item in pending]:
+                    future.result()
     return load_predictions(run_dir)
+
+
+def _run_case(method: Method, blind: BlindDataset, case_id: str) -> dict:
+    started = time.perf_counter()
+    try:
+        prediction, error = method.rank(blind[case_id]), None
+    except Exception as exc:  # one failing case must not end a long run
+        prediction, error = Prediction(services=[]), f"{type(exc).__name__}: {exc}"
+    return {
+        "case_id": case_id,
+        "dataset": blind.dataset,
+        "services": [str(s) for s in prediction.services][:KEEP],
+        "indicators": [str(s) for s in prediction.indicators][:KEEP],
+        "seconds": round(time.perf_counter() - started, 3),
+        "error": error,
+        "info": prediction.info,
+    }
 
 
 def load_predictions(run_dir: str | Path) -> pd.DataFrame:

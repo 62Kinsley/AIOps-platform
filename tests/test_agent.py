@@ -1,0 +1,140 @@
+"""The Claude Code agent against a fake ``claude`` CLI: the command, isolation checks, parsing."""
+
+import json
+import sys
+
+import pytest
+
+from aiops.agent.claude_code import DEFAULT_MODEL, SERVERS, TOOLS, AgentError, ClaudeCodeAgent
+from aiops.agent.prompt import PROMPT_VERSION
+from aiops.data import BlindDataset
+from aiops.evaluation import cli
+from aiops.evaluation.runner import load_predictions
+from tests.test_mcp_servers import KNOWLEDGE_TOOLS, MONITORING_TOOLS
+
+# A stand-in for `claude -p ... --output-format stream-json`: logs how it was started,
+# then prints a session transcript. FAKE_CLAUDE_MODE picks a scenario.
+FAKE = r'''#!@PYTHON@
+import json, os, sys
+mode = os.environ.get("FAKE_CLAUDE_MODE", "ok")
+with open(os.environ["FAKE_CLAUDE_LOG"], "w") as log:
+    json.dump({"argv": sys.argv[1:], "cwd_files": os.listdir("."),
+               "claude_env": sorted(k for k in os.environ if k.startswith("CLAUDE"))}, log)
+tools = @TOOLS@ + ["StructuredOutput"] + (["Read"] if mode == "extra-tool" else [])
+model = sys.argv[sys.argv.index("--model") + 1]
+def emit(message):
+    print(json.dumps(message))
+emit({"type": "system", "subtype": "init", "tools": tools, "model": model,
+      "claude_code_version": "9.9.9"})
+calls = [{"type": "tool_use", "name": "mcp__aiops-monitoring__detect_anomalies",
+          "input": {"case_id": "X", "service": "cartservice"}}]
+if mode == "stray-call":
+    calls.append({"type": "tool_use", "name": "Bash", "input": {"command": "ls"}})
+emit({"type": "assistant", "message": {"content": calls}})
+if mode == "error":
+    emit({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "boom"})
+    sys.exit(1)
+answer = {"root_causes": [{"service": "cartservice", "metric": "cpu"},
+                          {"service": "frontend", "metric": "unknown"}],
+          "fault": "cpu", "evidence": "cartservice cpu rose first"}
+emit({"type": "assistant", "message": {"content": [
+    {"type": "tool_use", "name": "StructuredOutput", "input": answer}]}})
+result = {"type": "result", "subtype": "success", "is_error": False, "num_turns": 3,
+          "duration_ms": 4200, "total_cost_usd": 0.12,
+          "usage": {"input_tokens": 10, "output_tokens": 20}, "result": json.dumps(answer)}
+if mode != "text-answer":
+    result["structured_output"] = answer
+emit(result)
+'''
+
+
+@pytest.fixture
+def fake_claude(tmp_path, monkeypatch):
+    path = tmp_path / "claude"
+    path.write_text(FAKE.replace("@PYTHON@", sys.executable)
+                    .replace("@TOOLS@", json.dumps(sorted(TOOLS))))
+    path.chmod(0o755)
+    log = tmp_path / "fake-claude.json"
+    monkeypatch.setenv("FAKE_CLAUDE_LOG", str(log))
+    monkeypatch.setenv("CLAUDECODE", "1")  # as inside a Claude Code session
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "parent-session")
+    return path, log
+
+
+@pytest.fixture
+def case(incident_layout, planted_case_id):
+    return BlindDataset.open("RE2-OB", incident_layout)[planted_case_id]
+
+
+def test_the_agent_expects_exactly_the_seven_tools():
+    assert SERVERS == {"aiops-monitoring": MONITORING_TOOLS, "aiops-knowledge": KNOWLEDGE_TOOLS}
+    assert len(TOOLS) == 7
+
+
+def test_one_case_runs_in_an_isolated_session(incident_layout, case, fake_claude):
+    path, log = fake_claude
+    agent = ClaudeCodeAgent(incident_layout, claude_bin=str(path))
+    prediction = agent.rank(case)
+    assert prediction.services == ["cartservice", "frontend"]
+    assert prediction.indicators == ["cartservice_cpu"]  # "unknown" metrics are not ranked
+    info = prediction.info
+    assert info["calls"] == ["detect_anomalies(service=cartservice)"] and info["tool_calls"] == 1
+    assert info["fault"] == "cpu" and info["cost_usd"] == 0.12 and not info["over_budget"]
+
+    started = json.loads(log.read_text())
+    argv = started["argv"]
+    assert argv[argv.index("-p") + 1] == f"Find the root cause of incident {case.case_id} in Online Boutique. The alert fired at t = 0 s."
+    assert argv[argv.index("--tools") + 1] == ""
+    assert {"--restricted", "--strict-mcp-config", "--no-session-persistence"} <= set(argv)
+    assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
+    allowed = argv[argv.index("--allowedTools") + 1:argv.index("--allowedTools") + 3]
+    assert allowed == ["mcp__aiops-monitoring", "mcp__aiops-knowledge"]
+    assert argv[argv.index("--model") + 1] == DEFAULT_MODEL
+    assert "at most 20 tool calls" in argv[argv.index("--system-prompt") + 1]
+    assert started["cwd_files"] == []  # nothing to read in the working directory
+    assert started["claude_env"] == []  # no variables of the surrounding session
+
+    servers = agent.mcp_config()["mcpServers"]
+    assert servers["aiops-monitoring"]["command"] == sys.executable
+    assert servers["aiops-monitoring"]["args"][-2:] == ["--data-dir", str(incident_layout.root.resolve())]
+    assert "--common-metrics" in ClaudeCodeAgent(
+        incident_layout, claude_bin=str(path), common_metrics_only=True
+    ).mcp_config()["mcpServers"]["aiops-monitoring"]["args"]
+
+
+def test_an_answer_given_as_text_is_parsed(incident_layout, case, fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "text-answer")
+    prediction = ClaudeCodeAgent(incident_layout, claude_bin=str(fake_claude[0])).rank(case)
+    assert prediction.services[0] == "cartservice"
+
+
+@pytest.mark.parametrize("mode, message", [
+    ("extra-tool", "extra ['Read']"),
+    ("stray-call", "outside the seven: ['Bash']"),
+    ("error", "error_during_execution: boom"),
+])
+def test_a_broken_session_fails_the_case(incident_layout, case, fake_claude, monkeypatch,
+                                         mode, message):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", mode)
+    with pytest.raises(AgentError, match=message.replace("[", r"\[").replace("]", r"\]")):
+        ClaudeCodeAgent(incident_layout, claude_bin=str(fake_claude[0])).rank(case)
+
+
+def test_a_session_on_another_model_fails(incident_layout, fake_claude):
+    agent = ClaudeCodeAgent(incident_layout, claude_bin=str(fake_claude[0]))
+    init = {"type": "system", "subtype": "init", "tools": sorted(TOOLS), "model": "claude-haiku-5-5"}
+    with pytest.raises(AgentError, match="ran claude-haiku-5-5"):
+        agent.parse(json.dumps(init))
+
+
+def test_the_agent_runs_through_the_evaluator(incident_layout, fake_claude, tmp_path, monkeypatch):
+    monkeypatch.setenv("AIOPS_CLAUDE_BIN", str(fake_claude[0]))
+    base = ["--data-dir", str(incident_layout.root), "--runs-dir", str(tmp_path)]
+    assert cli.main(base + ["run", "agent", "-d", "RE2-OB", "--jobs", "2"]) == 0
+    run_dir = tmp_path / "agent-opus-5-5-medium"
+    predictions = load_predictions(run_dir)
+    assert len(predictions) == 4 and predictions["error"].isna().all()
+    meta = json.loads((run_dir / "run.json").read_text())
+    assert meta["params"]["prompt"] == PROMPT_VERSION and meta["params"]["model"] == DEFAULT_MODEL
+    transcripts = sorted(p.stem for p in (run_dir / "transcripts").iterdir())
+    assert transcripts == sorted(predictions["case_id"])
