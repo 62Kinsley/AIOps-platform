@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -13,7 +14,8 @@ import pytest
 from aiops.data import BlindDataset
 from aiops.evaluation import cli
 from aiops.evaluation.baselines import AnomalyRanking
-from aiops.evaluation.runner import PREDICTIONS_FILE, Prediction, load_predictions, run_method
+from aiops.evaluation.runner import (PREDICTIONS_FILE, Prediction, StopRun, load_predictions,
+                                     run_method)
 from aiops.evaluation.scoring import (accuracy, assign_splits, average_accuracy, indicator_ranking,
                                       rank_of, score_cases, service_ranking, summarize, to_service)
 
@@ -122,6 +124,38 @@ def test_runner_records_errors_and_resumes(incident_layout, tmp_path):
         run_method(changed, cases, incident_layout, tmp_path)
     run_method(changed, cases, incident_layout, tmp_path, fresh=True)
     assert changed.calls == ids
+
+
+class Limited:
+    """A fake method whose account runs out after ``allowed`` cases."""
+
+    name = "limited"
+    params: dict = {}
+
+    def __init__(self, allowed):
+        self.allowed = allowed
+        self.calls = []
+        self.lock = threading.Lock()
+
+    def rank(self, case):
+        with self.lock:
+            self.calls.append(case.case_id)
+            n = len(self.calls)
+        if n > self.allowed:
+            raise StopRun("usage limit reached")
+        return Prediction(services=["frontend"])
+
+
+@pytest.mark.parametrize("jobs", [1, 2])
+def test_a_stop_ends_the_run_and_keeps_finished_cases(incident_layout, tmp_path, jobs):
+    ids = BlindDataset.open("RE2-OB", incident_layout).case_ids
+    with pytest.raises(StopRun):
+        run_method(Limited(allowed=1), {"RE2-OB": ids}, incident_layout, tmp_path, jobs=jobs)
+    kept = load_predictions(tmp_path)
+    assert len(kept) == 1 and kept["error"].isna().all()  # no case is recorded as failed
+    method = Limited(allowed=10)
+    out = run_method(method, {"RE2-OB": ids}, incident_layout, tmp_path, jobs=jobs)
+    assert len(out) == len(ids) and sorted(method.calls) == sorted(set(ids) - set(kept["case_id"]))
 
 
 def test_a_record_cut_short_by_an_interrupt_is_rerun(incident_layout, tmp_path):

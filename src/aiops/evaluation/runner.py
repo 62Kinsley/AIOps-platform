@@ -44,6 +44,14 @@ class Prediction:
     info: dict[str, Any] = field(default_factory=dict)
 
 
+class StopRun(Exception):
+    """Raised by a method to end the whole run, e.g. when a usage limit is reached.
+
+    Finished cases are kept, the case that raised is not recorded, and cases not
+    yet started are cancelled: running the same command again continues the run.
+    """
+
+
 class Method(Protocol):
     name: str
     params: dict[str, Any]  # what distinguishes this configuration; recorded with the run
@@ -101,9 +109,12 @@ def run_method(method: Method, cases: Mapping[str, Iterable[str]], layout: DataL
             for item in pending:
                 record(item)
         else:
-            with ThreadPoolExecutor(max_workers=jobs) as pool:
+            pool = ThreadPoolExecutor(max_workers=jobs)
+            try:
                 for future in [pool.submit(record, item) for item in pending]:
                     future.result()
+            finally:  # on StopRun, cases not yet started never start
+                pool.shutdown(wait=True, cancel_futures=True)
     return load_predictions(run_dir)
 
 
@@ -111,6 +122,8 @@ def _run_case(method: Method, blind: BlindDataset, case_id: str) -> dict:
     started = time.perf_counter()
     try:
         prediction, error = method.rank(blind[case_id]), None
+    except StopRun:
+        raise
     except Exception as exc:  # one failing case must not end a long run
         prediction, error = Prediction(services=[]), f"{type(exc).__name__}: {exc}"
     return {

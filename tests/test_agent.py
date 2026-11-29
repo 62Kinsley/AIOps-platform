@@ -5,7 +5,8 @@ import sys
 
 import pytest
 
-from aiops.agent.claude_code import DEFAULT_MODEL, SERVERS, TOOLS, AgentError, ClaudeCodeAgent
+from aiops.agent.claude_code import (DEFAULT_MODEL, SERVERS, TOOLS, AgentError, ClaudeCodeAgent,
+                                     UsageLimit)
 from aiops.agent.prompt import PROMPT_VERSION
 from aiops.data import BlindDataset
 from aiops.evaluation import cli
@@ -26,6 +27,10 @@ def emit(message):
     print(json.dumps(message))
 emit({"type": "system", "subtype": "init", "tools": tools, "model": model,
       "claude_code_version": "9.9.9"})
+if mode == "limit":  # what Claude Code 2.1.332 printed when the 5-hour limit was hit
+    emit({"type": "result", "subtype": "success", "is_error": True,
+          "result": "You've hit your 5-hour limit · resets 4:30pm (America/Los_Angeles)"})
+    sys.exit(1)
 calls = [{"type": "tool_use", "name": "mcp__aiops-monitoring__detect_anomalies",
           "input": {"case_id": "X", "service": "cartservice"}}]
 if mode == "stray-call":
@@ -118,6 +123,18 @@ def test_a_broken_session_fails_the_case(incident_layout, case, fake_claude, mon
     monkeypatch.setenv("FAKE_CLAUDE_MODE", mode)
     with pytest.raises(AgentError, match=message.replace("[", r"\[").replace("]", r"\]")):
         ClaudeCodeAgent(incident_layout, claude_bin=str(fake_claude[0])).rank(case)
+
+
+def test_a_usage_limit_stops_the_run(incident_layout, case, fake_claude, tmp_path, monkeypatch,
+                                     capsys):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "limit")
+    with pytest.raises(UsageLimit, match="hit your 5-hour limit"):
+        ClaudeCodeAgent(incident_layout, claude_bin=str(fake_claude[0])).rank(case)
+    monkeypatch.setenv("AIOPS_CLAUDE_BIN", str(fake_claude[0]))
+    base = ["--data-dir", str(incident_layout.root), "--runs-dir", str(tmp_path)]
+    assert cli.main(base + ["run", "agent", "-d", "RE2-OB", "--jobs", "2"]) == cli.STOPPED
+    assert "run stopped: You've hit your 5-hour limit" in capsys.readouterr().err
+    assert not (tmp_path / "agent-opus-5-5-medium" / "predictions.jsonl").read_text()
 
 
 def test_a_session_on_another_model_fails(incident_layout, fake_claude):

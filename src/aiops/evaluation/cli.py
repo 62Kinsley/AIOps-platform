@@ -24,7 +24,8 @@ from aiops.agent.claude_code import DEFAULT_MODEL, ClaudeCodeAgent
 from aiops.data.catalog import DATASETS, DataLayout, normalize_dataset
 from aiops.data.dataset import MANIFEST_FILE
 from aiops.evaluation.baselines import AnomalyRanking
-from aiops.evaluation.runner import Method, load_predictions, run_method
+from aiops.evaluation.runner import (PREDICTIONS_FILE, Method, StopRun, load_predictions,
+                                     run_method)
 from aiops.evaluation.scoring import (SCORES_FILE, SPLITS, macro_mean, score_cases, select_cases,
                                       summarize, write_scores)
 
@@ -34,6 +35,7 @@ METHODS: dict[str, Callable[[DataLayout, argparse.Namespace], Method]] = {
     "agent": lambda layout, args: ClaudeCodeAgent(layout, model=args.model, effort=args.effort),
 }
 EFFORTS = ["low", "medium", "high", "xhigh", "max"]
+STOPPED = 3  # exit status of a run that stopped early (e.g. on a usage limit)
 SUMMARY_COLUMNS = ["cases", "AC@1", "AC@3", "AC@5", "Avg@5", "fine Avg@5", "random AC@1"]
 FAULT_COLUMNS = ["cases", "AC@1", "AC@3", "Avg@5", "fine Avg@5"]
 
@@ -100,12 +102,22 @@ def _run(args, layout: DataLayout, runs_dir: Path) -> int:
             print(f"  {len(ran)} cases done, {time.perf_counter() - started:.0f} s", flush=True)
 
     started = time.perf_counter()
-    predictions = run_method(method, cases, layout, run_dir, fresh=args.fresh, jobs=args.jobs,
-                             progress=progress)
+    stopped = None
+    try:
+        predictions = run_method(method, cases, layout, run_dir, fresh=args.fresh, jobs=args.jobs,
+                                 progress=progress)
+    except StopRun as stop:
+        stopped = stop
+        has_any = (run_dir / PREDICTIONS_FILE).is_file()
+        predictions = load_predictions(run_dir) if has_any else pd.DataFrame(columns=["case_id"])
     print(f"ran {len(ran)} cases in {time.perf_counter() - started:.1f} s"
-          + (f" ({total - len(ran)} done earlier)" if total > len(ran) else ""))
+          + (f" ({total - len(ran)} done earlier)" if total > len(ran) and not stopped else ""))
+    if stopped is not None:
+        print(f"run stopped: {stopped}\nFinished cases are kept; run the same command again "
+              "later to continue.", file=sys.stderr)
     wanted = {case_id for ids in cases.values() for case_id in ids}
-    return _report(predictions[predictions["case_id"].isin(wanted)], layout, run_dir, args)
+    status = _report(predictions[predictions["case_id"].isin(wanted)], layout, run_dir, args)
+    return STOPPED if stopped is not None else status
 
 
 def _score(args, layout: DataLayout, runs_dir: Path) -> int:

@@ -304,18 +304,55 @@ for error analysis. The run name includes the model and effort
 (`agent-opus-5-5-medium`), and the run's parameters include a hash of the prompt, so a run
 cannot be resumed with a changed prompt.
 
-**First trial.** This was 18 dev cases, 2 per dataset, on Opus 5.5 at medium effort, with
-the first, untuned prompt.
+**Results** on the test split (543 cases), with Opus 5.5 at medium effort and the prompt as
+first written. No prompt change was made after seeing any case.
 
-- **Service.** AC@1 was 1.00 (18/18); the anomaly baseline scored 0.72 on the same cases.
-  The agent got all 5 of the baseline's misses right: four RE3 cases where callers' error
-  counts outrank the faulty service, and an RE1-TT disk fault.
-- **Fault type.** It was right in 12 of 18 cases (fine Avg@5 0.58). Socket, disk and loss
-  faults were often called CPU.
-- **Cost.** A case took 3.3 tool calls and 14 s on average. Claude Code's estimate at API
-  prices was $0.11 per case.
+| Dataset | Agent AC@1 | Avg@5 | fine Avg@5 | `anomaly` AC@1 |
+|---|---:|---:|---:|---:|
+| RE1-OB | 0.94 | 0.99 | 0.75 | 0.88 |
+| RE1-SS | 0.98 | 1.00 | 0.76 | 0.95 |
+| RE1-TT | 0.99 | 0.99 | 0.77 | 0.73 |
+| RE2-OB | 1.00 | 1.00 | 0.76 | 0.85 |
+| RE2-SS | 1.00 | 1.00 | 0.76 | 0.87 |
+| RE2-TT | 1.00 | 1.00 | 0.65 | 0.85 |
+| RE3-OB | 1.00 | 1.00 | – | 0.60 |
+| RE3-SS | 1.00 | 1.00 | – | 0.48 |
+| RE3-TT | 1.00 | 1.00 | – | 0.68 |
+| Mean | 0.99 | 1.00 | 0.74 | 0.76 |
 
-18 cases are too few for a reliable number; the test split is the real measure.
+- **Against the baseline.** The agent ranks first the root cause of 91 cases the baseline
+  misses. It misses 4 that the baseline gets right, and both miss 5. Its fixes come from
+  reading the telemetry as an engineer would:
+  - comparing caller-side and callee-side latency, to place a delay or packet loss on the
+    right side of a call;
+  - discounting callers whose error counts rose from zero;
+  - dismissing names that are not services.
+- **Its 9 misses.**
+  - Six RE1-OB adservice delay or loss faults were blamed on checkoutservice, whose latency
+    rose earlier. adservice came second each time.
+  - Two RE1-SS payment loss faults were blamed on payment's caller, orders. These cases
+    have metrics only, and without traces the two sides of the call can't be told apart.
+  - One RE1-TT loss fault: the agent followed an unrelated CPU burst.
+- **Fault type is its weak spot.** It was right in 352 of 543 cases (65%).
+  - Most disk faults were called CPU (61 of 90).
+  - Most packet loss faults were called delay (70 of 90).
+  - Almost all socket faults were called CPU (29 of 30).
+
+  Loss and delay share the latency indicator, so only the disk and socket mistakes cost
+  metric-level points.
+- **No sign of memorization.** RCAEval is public, so a model might know which services the
+  benchmark tends to break. If it used that knowledge, the alternatives it lists after its
+  first choice would favour those services. They don't: among the 2nd to 5th candidates,
+  the share of the benchmark's root-cause services is about the same as in the baseline's
+  rankings (0.47 vs 0.48 on RE1-OB, 0.10 vs 0.10 on RE2-TT). This doesn't rule
+  memorization out, but nothing points to it.
+- **Cost.** A case took 2.9 tool calls and 13 s on average, so with 2 cases at a time the
+  test split took about an hour. Claude Code's estimate at API prices was $0.09 per case,
+  $49 in all. On a subscription none of this is billed per token; it counts toward the
+  plan's usage limits.
+- **Caveats.** Each case was run once, and an LLM's answers vary between runs. RCAEval
+  also injects one fault at a time into an otherwise quiet system, so its root causes are
+  much easier to see than in most real incidents.
 
 **Tests.** `tests/test_agent.py` runs the agent against a fake `claude` CLI. It checks the
 command line and its isolation flags, the empty working directory, the transcript checks,

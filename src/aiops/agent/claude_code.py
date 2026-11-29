@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -31,7 +32,7 @@ import aiops
 from aiops.agent.prompt import ANSWER_SCHEMA, PROMPT_VERSION, system_prompt, task
 from aiops.data.catalog import DataLayout
 from aiops.data.dataset import BlindCase
-from aiops.evaluation.runner import Prediction
+from aiops.evaluation.runner import Prediction, StopRun
 
 DEFAULT_MODEL = "claude-opus-5-5"
 SERVERS = {
@@ -47,6 +48,16 @@ BUNDLED_CLI = ".vscode/extensions/anthropic.claude-code-*/resources/native-binar
 
 class AgentError(RuntimeError):
     """The session failed, or did not run under the isolation it must have."""
+
+
+class UsageLimit(StopRun):
+    """The account hit a usage or rate limit: stop the run and continue it later."""
+
+
+# How a session that failed on the account's limits reports it, in its result or stderr,
+# e.g. "You've hit your 5-hour limit · resets 4:30pm (America/Los_Angeles)".
+LIMIT_MESSAGE = re.compile(
+    r"usage limit|rate limit|hit your\b.{0,30}?\blimit|limit reached|\b429\b", re.I)
 
 
 def find_claude() -> str:
@@ -141,6 +152,11 @@ class ClaudeCodeAgent:
                         calls.append({"tool": block.get("name"), "input": block.get("input")})
             elif kind == "result":
                 result = message
+        failed = result is None or result.get("is_error") or result.get("subtype") != "success"
+        if failed:
+            report = f"{(result or {}).get('result') or ''} {stderr.strip()[-300:]}".strip()
+            if LIMIT_MESSAGE.search(report):
+                raise UsageLimit(report[:300])
         if init is None:
             raise AgentError("the session did not start: " + (stderr.strip()[-300:] or "no output"))
         tools = set(init.get("tools") or []) - {ANSWER_TOOL}
