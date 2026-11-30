@@ -20,8 +20,9 @@ summary: Requests to or from one service intermittently stall or fail; tail late
 
 ## Confirm
 
-1. `detect_anomalies(metric="latency")`: compare the p50 and p90 scores of the suspect and its
-   callers; a much stronger p90 anomaly suggests loss.
+1. `detect_anomalies(service=<suspect>)`: compare the `change` of its `latency-50` and
+   `latency-90`. A p90 factor about three or more times the p50 factor (p50 x1.5, p90 x40)
+   suggests loss; similar factors suggest delay. Compare changes, not scores.
 2. `query_traces(service=<suspect>)`: p90 ratio much larger than the p50 change, error rates up
    on the suspect's edges.
 3. `search_logs(query="timeout|reset|unavailable|refused")`: which service the errors name.

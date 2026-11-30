@@ -26,8 +26,8 @@ from aiops.data.dataset import MANIFEST_FILE
 from aiops.evaluation.baselines import AnomalyRanking
 from aiops.evaluation.runner import (PREDICTIONS_FILE, Method, StopRun, load_predictions,
                                      run_method)
-from aiops.evaluation.scoring import (SCORES_FILE, SPLITS, macro_mean, score_cases, select_cases,
-                                      summarize, write_scores)
+from aiops.evaluation.scoring import (FAULT_ACC, SCORES_FILE, SPLITS, macro_mean, score_cases,
+                                      select_cases, summarize, write_scores)
 
 METHODS: dict[str, Callable[[DataLayout, argparse.Namespace], Method]] = {
     "anomaly": lambda layout, args: AnomalyRanking(layout),
@@ -36,8 +36,9 @@ METHODS: dict[str, Callable[[DataLayout, argparse.Namespace], Method]] = {
 }
 EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 STOPPED = 3  # exit status of a run that stopped early (e.g. on a usage limit)
-SUMMARY_COLUMNS = ["cases", "AC@1", "AC@3", "AC@5", "Avg@5", "fine Avg@5", "random AC@1"]
-FAULT_COLUMNS = ["cases", "AC@1", "AC@3", "Avg@5", "fine Avg@5"]
+SUMMARY_COLUMNS = ["cases", "AC@1", "AC@3", "AC@5", "Avg@5", "fine Avg@5", FAULT_ACC,
+                   "random AC@1"]
+FAULT_COLUMNS = ["cases", "AC@1", "AC@3", "Avg@5", "fine Avg@5", FAULT_ACC]
 
 
 def main(argv: list[str] | None = None) -> int:

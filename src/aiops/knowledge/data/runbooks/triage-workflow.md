@@ -36,8 +36,12 @@ fault) and give a ranked list of the next most likely candidates.
 6. **Rule out victims.** For each other anomalous service, explain its anomaly as an effect of
    the suspect (it calls the suspect, its onset is the same or later, its own resources are
    normal). An anomaly you cannot explain is a reason to reconsider.
-7. **Report** the root-cause service, the fault type if clear, the evidence (metric, log or
-   trace observations with times), and the alternatives you ruled out and why.
+7. **Name the fault type** from the root cause's own metrics: `detect_anomalies(service=...)`
+   lists every series of the service with its `change` against the baseline. Compare changes,
+   not scores, and follow the order in the fault-types runbook. CPU rises with most faults, so
+   it is the fault only when nothing else of the service changed clearly.
+8. **Report** the root-cause service, the fault type, the evidence (metric, log or trace
+   observations with times), and the alternatives you ruled out and why.
 
 ## Pitfalls
 

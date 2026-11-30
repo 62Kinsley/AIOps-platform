@@ -13,11 +13,15 @@ the labels. The session uses the machine's Claude Code login (a claude.ai
 subscription or an API key). Its final answer is validated against
 :data:`~aiops.agent.prompt.ANSWER_SCHEMA` (``--json-schema``). Every session is
 checked afterwards: it must have had exactly the seven tools, run the requested
-model, and called nothing else, or the case fails.
+model, and called nothing else, or the case fails. A call to a tool name the
+session does not have (say, the right tool under the wrong server's prefix) runs
+nothing: Claude Code answers it with "No such tool available" and the model goes
+on. Such calls are recorded in the prediction, not failed.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -58,6 +62,23 @@ class UsageLimit(StopRun):
 # e.g. "You've hit your 5-hour limit · resets 4:30pm (America/Los_Angeles)".
 LIMIT_MESSAGE = re.compile(
     r"usage limit|rate limit|hit your\b.{0,30}?\blimit|limit reached|\b429\b", re.I)
+# How Claude Code answers a call to a tool the session does not have, e.g.
+# "<tool_use_error>Error: No such tool available: mcp__aiops-monitoring__search_runbooks</tool_use_error>".
+NO_SUCH_TOOL = "No such tool available"
+
+
+def tools_version() -> str:
+    """A hash of the code and data behind the seven tools (the Monitoring and Knowledge
+    servers and their shared MCP support): like the prompt version, part of the agent's
+    parameters, so that a run made with other tool outputs or runbooks is not resumed."""
+    root = Path(aiops.__file__).resolve().parent
+    files = [root / "mcp_support.py"] + sorted(
+        path for package in ("monitoring", "knowledge") for path in (root / package).rglob("*")
+        if path.suffix in {".py", ".md", ".json"})
+    digest = hashlib.sha256()
+    for path in files:
+        digest.update(path.relative_to(root).as_posix().encode() + b"\0" + path.read_bytes())
+    return digest.hexdigest()[:8]
 
 
 def find_claude() -> str:
@@ -90,7 +111,7 @@ class ClaudeCodeAgent:
         self.name = f"agent-{model.removeprefix('claude-')}" + (f"-{effort}" if effort else "")
         self.params = {"backend": "claude-code", "model": model, "effort": effort,
                        "max_tool_calls": max_tool_calls, "common_metrics_only": common_metrics_only,
-                       "prompt": PROMPT_VERSION}
+                       "prompt": PROMPT_VERSION, "tools": tools_version()}
 
     def rank(self, case: BlindCase) -> Prediction:
         with tempfile.TemporaryDirectory(prefix="aiops-agent-") as tmp:
@@ -135,7 +156,7 @@ class ClaudeCodeAgent:
 
     def parse(self, stdout: str, *, stderr: str = "") -> Prediction:
         """Check a session's stream-json transcript and turn its answer into a Prediction."""
-        init, result, calls = None, None, []
+        init, result, calls, unknown = None, None, [], set()
         for line in stdout.splitlines():
             if not line.startswith("{"):
                 continue
@@ -149,7 +170,15 @@ class ClaudeCodeAgent:
             elif kind == "assistant":
                 for block in (message.get("message") or {}).get("content") or []:
                     if block.get("type") == "tool_use":
-                        calls.append({"tool": block.get("name"), "input": block.get("input")})
+                        calls.append({"id": block.get("id"), "tool": block.get("name"),
+                                      "input": block.get("input")})
+            elif kind == "user":
+                content = (message.get("message") or {}).get("content")
+                for block in content if isinstance(content, list) else []:
+                    if (block.get("type") == "tool_result" and block.get("is_error")
+                            and block.get("tool_use_id")
+                            and NO_SUCH_TOOL in _text(block.get("content"))):
+                        unknown.add(block["tool_use_id"])
             elif kind == "result":
                 result = message
         failed = result is None or result.get("is_error") or result.get("subtype") != "success"
@@ -165,6 +194,9 @@ class ClaudeCodeAgent:
                              f"missing {sorted(TOOLS - tools)}")
         if init.get("model") != self.model:
             raise AgentError(f"the session ran {init.get('model')}, not {self.model}")
+        # Calls Claude Code refused because the session has no such tool ran nothing.
+        misnamed = [c["tool"] for c in calls if c["id"] in unknown]
+        calls = [c for c in calls if c["id"] not in unknown]
         stray = sorted({c["tool"] for c in calls} - TOOLS - {ANSWER_TOOL})
         if stray:
             raise AgentError(f"the session called tools outside the seven: {stray}")
@@ -188,6 +220,7 @@ class ClaudeCodeAgent:
             "tool_calls": len(calls),
             "over_budget": len(calls) > self.max_tool_calls,
             "calls": [_compact(c) for c in calls],
+            "unknown_tool_calls": misnamed,
             "turns": result.get("num_turns"),
             "duration_s": round((result.get("duration_ms") or 0) / 1000, 1),
             # Claude Code's estimate at API prices; a subscription is not billed per token
@@ -216,6 +249,13 @@ def _json_object(text: str) -> dict | None:
     except json.JSONDecodeError:
         return None
     return value if isinstance(value, dict) else None
+
+
+def _text(content: Any) -> str:
+    """The text of a tool result, given as a string or as a list of content blocks."""
+    if isinstance(content, list):
+        return " ".join(str(block.get("text", "")) for block in content if isinstance(block, dict))
+    return str(content or "")
 
 
 def _compact(call: dict) -> str:

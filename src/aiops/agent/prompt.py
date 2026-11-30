@@ -34,12 +34,16 @@ such as an error count that was zero before the alert, scores very high on its f
 - Names that are not services of the system (load balancers, sidecars, virtual clusters, \
 services of another system) are not root causes; get_service_topology tells you which names are \
 real services.
+- Once you have the root cause, name its fault type from its own metrics, not its callers': \
+detect_anomalies(service=<root cause>) gives every one of its series with its change against \
+the baseline. Anomaly scores do not compare metrics, and CPU rises with most faults. Before \
+answering, read search_runbooks("fault-types", top_k=1) and follow its order of checks.
 - Use at most {max_tool_calls} tool calls. Work on your own: nobody will answer questions.
 
 Answer with up to five candidate services, most likely first, named as in get_incident_overview. \
-For each, give the metric that shows the fault best (cpu, mem, diskio, socket or latency; \
-unknown if none does). Also give the fault type you suspect and a short summary of the evidence \
-for your first choice."""
+For each, give the metric of the fault you suspect there: the resource at fault (cpu, mem, \
+diskio, socket), or latency for network and code-level faults; unknown if you cannot tell. Also \
+give the fault type of your first choice and a short summary of the evidence for it."""
 
 ANSWER_SCHEMA = {
     "type": "object",

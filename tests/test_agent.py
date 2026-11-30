@@ -6,11 +6,13 @@ import sys
 import pytest
 
 from aiops.agent.claude_code import (DEFAULT_MODEL, SERVERS, TOOLS, AgentError, ClaudeCodeAgent,
-                                     UsageLimit)
-from aiops.agent.prompt import PROMPT_VERSION
+                                     UsageLimit, tools_version)
+from aiops.agent.prompt import FAULTS, PROMPT_VERSION, system_prompt
 from aiops.data import BlindDataset
 from aiops.evaluation import cli
 from aiops.evaluation.runner import load_predictions
+from aiops.evaluation.scoring import FAULT_ACC, FAULT_TYPES
+from aiops.knowledge.runbooks import RunbookIndex
 from tests.test_mcp_servers import KNOWLEDGE_TOOLS, MONITORING_TOOLS
 
 # A stand-in for `claude -p ... --output-format stream-json`: logs how it was started,
@@ -31,11 +33,21 @@ if mode == "limit":  # what Claude Code 2.1.332 printed when the 5-hour limit wa
     emit({"type": "result", "subtype": "success", "is_error": True,
           "result": "You've hit your 5-hour limit · resets 4:30pm (America/Los_Angeles)"})
     sys.exit(1)
-calls = [{"type": "tool_use", "name": "mcp__aiops-monitoring__detect_anomalies",
+calls = [{"type": "tool_use", "id": "toolu_1", "name": "mcp__aiops-monitoring__detect_anomalies",
           "input": {"case_id": "X", "service": "cartservice"}}]
+refusal = {"stray-call": "Permission to use Bash has been denied.",
+           # what Claude Code answered when the model put a tool under the wrong server
+           "misnamed-call": "<tool_use_error>Error: No such tool available: "
+                            "mcp__aiops-monitoring__search_runbooks</tool_use_error>"}.get(mode)
 if mode == "stray-call":
-    calls.append({"type": "tool_use", "name": "Bash", "input": {"command": "ls"}})
+    calls.append({"type": "tool_use", "id": "toolu_2", "name": "Bash", "input": {"command": "ls"}})
+if mode == "misnamed-call":
+    calls.append({"type": "tool_use", "id": "toolu_2", "name": "mcp__aiops-monitoring__search_runbooks",
+                  "input": {"query": "fault-types"}})
 emit({"type": "assistant", "message": {"content": calls}})
+if refusal:
+    emit({"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "toolu_2", "is_error": True, "content": refusal}]}})
 if mode == "error":
     emit({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "boom"})
     sys.exit(1)
@@ -76,6 +88,13 @@ def test_the_agent_expects_exactly_the_seven_tools():
     assert len(TOOLS) == 7
 
 
+def test_the_answer_can_name_every_fault_type_the_evaluator_scores():
+    assert set(FAULT_TYPES.values()) | {"code"} <= set(FAULTS)
+    # the runbook the prompt sends the agent to exists
+    assert "fault-types" in {r.id for r in RunbookIndex.load().runbooks}
+    assert 'search_runbooks("fault-types"' in system_prompt(20)
+
+
 def test_one_case_runs_in_an_isolated_session(incident_layout, case, fake_claude):
     path, log = fake_claude
     agent = ClaudeCodeAgent(incident_layout, claude_bin=str(path))
@@ -85,6 +104,7 @@ def test_one_case_runs_in_an_isolated_session(incident_layout, case, fake_claude
     info = prediction.info
     assert info["calls"] == ["detect_anomalies(service=cartservice)"] and info["tool_calls"] == 1
     assert info["fault"] == "cpu" and info["cost_usd"] == 0.12 and not info["over_budget"]
+    assert info["unknown_tool_calls"] == []
 
     started = json.loads(log.read_text())
     argv = started["argv"]
@@ -113,9 +133,18 @@ def test_an_answer_given_as_text_is_parsed(incident_layout, case, fake_claude, m
     assert prediction.services[0] == "cartservice"
 
 
+def test_a_call_to_a_tool_the_session_lacks_is_recorded_not_failed(incident_layout, case,
+                                                                   fake_claude, monkeypatch):
+    # Claude Code refused it ("No such tool available"), so it ran nothing
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "misnamed-call")
+    info = ClaudeCodeAgent(incident_layout, claude_bin=str(fake_claude[0])).rank(case).info
+    assert info["unknown_tool_calls"] == ["mcp__aiops-monitoring__search_runbooks"]
+    assert info["calls"] == ["detect_anomalies(service=cartservice)"] and info["tool_calls"] == 1
+
+
 @pytest.mark.parametrize("mode, message", [
     ("extra-tool", "extra ['Read']"),
-    ("stray-call", "outside the seven: ['Bash']"),
+    ("stray-call", "outside the seven: ['Bash']"),  # refused, but not as an unknown tool
     ("error", "error_during_execution: boom"),
 ])
 def test_a_broken_session_fails_the_case(incident_layout, case, fake_claude, monkeypatch,
@@ -153,5 +182,9 @@ def test_the_agent_runs_through_the_evaluator(incident_layout, fake_claude, tmp_
     assert len(predictions) == 4 and predictions["error"].isna().all()
     meta = json.loads((run_dir / "run.json").read_text())
     assert meta["params"]["prompt"] == PROMPT_VERSION and meta["params"]["model"] == DEFAULT_MODEL
+    assert meta["params"]["tools"] == tools_version()
     transcripts = sorted(p.stem for p in (run_dir / "transcripts").iterdir())
     assert transcripts == sorted(predictions["case_id"])
+    # the fake always answers "cpu": right on the planted cpu case, so the accuracy is scored
+    scores = json.loads((run_dir / "scores.json").read_text())
+    assert 0 < scores["all"]["mean"][FAULT_ACC] <= 1

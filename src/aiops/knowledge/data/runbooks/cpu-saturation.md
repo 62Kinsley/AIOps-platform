@@ -11,7 +11,8 @@ summary: One service's CPU jumps to a plateau, its own operations slow down, and
 - **Metrics.** The faulty service's `cpu` rises sharply at the onset, often to a flat plateau
   (the CPU limit, or what the stressor takes). Its `latency-50` and `latency-90` rise at the
   same time. Callers' latencies rise a little later or at the same time. Other services' CPU
-  stays flat or drops slightly, since less traffic gets through.
+  stays flat or drops slightly, since less traffic gets through. The service's own `mem`,
+  `diskio` and `socket` stay near their baselines (sockets within about x1.5).
 - **Traces.** The faulty service's own spans get longer (callee side grows). Inside them the
   gap before its first child span (a database or downstream call) grows: the request waits for
   CPU before any work happens. Callers' client spans grow by about the same amount.
@@ -28,6 +29,10 @@ summary: One service's CPU jumps to a plateau, its own operations slow down, and
 
 ## Distinguish from
 
+- **Any other resource fault.** CPU rises with almost every stressor (memory, disk, socket),
+  because the stressing process runs on the CPU, and often by the largest factor. Name CPU
+  saturation only when the service's `mem`, `diskio` and `socket` stayed near their baselines
+  (see fault-types).
 - **A busy caller.** A service that retries or waits on a slow callee can use more CPU too, but
   its rise is smaller, and its callee shows the stronger change and the earlier onset.
 - **More load.** If `workload` rises at the entry point and CPU rises across many services, the

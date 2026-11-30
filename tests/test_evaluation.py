@@ -16,8 +16,9 @@ from aiops.evaluation import cli
 from aiops.evaluation.baselines import AnomalyRanking
 from aiops.evaluation.runner import (PREDICTIONS_FILE, Prediction, StopRun, load_predictions,
                                      run_method)
-from aiops.evaluation.scoring import (accuracy, assign_splits, average_accuracy, indicator_ranking,
-                                      rank_of, score_cases, service_ranking, summarize, to_service)
+from aiops.evaluation.scoring import (FAULT_ACC, accuracy, assign_splits, average_accuracy,
+                                      fault_type, indicator_ranking, rank_of, score_cases,
+                                      service_ranking, summarize, to_service)
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 
@@ -55,6 +56,26 @@ def test_summary_leaves_code_faults_out_of_the_metric_level():
     assert row["random AC@1"] == pytest.approx(0.075) and row["errors"] == 1
     by_fault = summarize(cases, by=("dataset", "fault")).set_index("fault")
     assert np.isnan(by_fault.loc["f1", "fine Avg@5"]) and by_fault.loc["f1", "AC@1"] == 0.5
+
+
+def test_fault_type_accuracy():
+    assert [fault_type(f) for f in ("cpu", "mem", "disk", "socket", "f1", "f5")] == [
+        "cpu", "memory", "disk", "socket", "code", "code"]
+    cases = pd.DataFrame({
+        "dataset": ["X"] * 4,
+        "fault": ["mem", "mem", "f2", "loss"],
+        "fault_type": ["memory", "memory", "code", "loss"],
+        "predicted_fault": ["memory", "cpu", "code", None],  # None: the case failed
+        "indicator": ["mem", "mem", None, "latency"],
+        "rank": [1.0] * 4, "rank_fine": [1.0, 1.0, np.nan, 1.0], "chance_ac1": [0.1] * 4,
+        "error": [None, None, None, "RuntimeError: boom"],
+    })
+    assert summarize(cases).iloc[0][FAULT_ACC] == 0.5  # a failed case is a miss
+    by_fault = summarize(cases, by=("dataset", "fault")).set_index("fault")[FAULT_ACC]
+    assert by_fault.to_dict() == {"mem": 0.5, "f2": 1.0, "loss": 0.0}
+    # a method that names no fault types gets no fault accuracy, rather than 0
+    assert np.isnan(summarize(cases.assign(predicted_fault=None)).iloc[0][FAULT_ACC])
+    assert np.isnan(summarize(cases.drop(columns="predicted_fault")).iloc[0][FAULT_ACC])
 
 
 def test_split_puts_one_case_per_root_cause_and_fault_in_dev():
@@ -191,6 +212,7 @@ def test_run_and_score_from_the_command_line(incident_layout, planted_case_id, t
     assert scores["all"]["datasets"][0]["dataset"] == "RE2-OB"
     # dev holds one case per (root cause, fault): 3 of this mirror's 4 RE2-OB cases
     assert [scores[s]["datasets"][0]["cases"] for s in ("all", "dev", "test")] == [4, 3, 1]
+    assert scores["all"]["mean"][FAULT_ACC] is None  # the baseline names no fault types
 
     # scoring a selection prints it but leaves the run's files covering the whole run
     assert cli.main(base + ["score", "anomaly", "--split", "dev"]) == 0
