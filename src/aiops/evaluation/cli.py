@@ -20,19 +20,25 @@ from pathlib import Path
 
 import pandas as pd
 
+from aiops.agent.claude_code import DEFAULT_MODEL, ClaudeCodeAgent
 from aiops.data.catalog import DATASETS, DataLayout, normalize_dataset
 from aiops.data.dataset import MANIFEST_FILE
 from aiops.evaluation.baselines import AnomalyRanking
-from aiops.evaluation.runner import Method, load_predictions, run_method
-from aiops.evaluation.scoring import (SCORES_FILE, SPLITS, macro_mean, score_cases, select_cases,
-                                      summarize, write_scores)
+from aiops.evaluation.runner import (PREDICTIONS_FILE, Method, StopRun, load_predictions,
+                                     run_method)
+from aiops.evaluation.scoring import (FAULT_ACC, SCORES_FILE, SPLITS, macro_mean, score_cases,
+                                      select_cases, summarize, write_scores)
 
-METHODS: dict[str, Callable[[DataLayout], Method]] = {
-    "anomaly": lambda layout: AnomalyRanking(layout),
-    "anomaly-common": lambda layout: AnomalyRanking(layout, common_metrics_only=True),
+METHODS: dict[str, Callable[[DataLayout, argparse.Namespace], Method]] = {
+    "anomaly": lambda layout, args: AnomalyRanking(layout),
+    "anomaly-common": lambda layout, args: AnomalyRanking(layout, common_metrics_only=True),
+    "agent": lambda layout, args: ClaudeCodeAgent(layout, model=args.model, effort=args.effort),
 }
-SUMMARY_COLUMNS = ["cases", "AC@1", "AC@3", "AC@5", "Avg@5", "fine Avg@5", "random AC@1"]
-FAULT_COLUMNS = ["cases", "AC@1", "AC@3", "Avg@5", "fine Avg@5"]
+EFFORTS = ["low", "medium", "high", "xhigh", "max"]
+STOPPED = 3  # exit status of a run that stopped early (e.g. on a usage limit)
+SUMMARY_COLUMNS = ["cases", "AC@1", "AC@3", "AC@5", "Avg@5", "fine Avg@5", FAULT_ACC,
+                   "random AC@1"]
+FAULT_COLUMNS = ["cases", "AC@1", "AC@3", "Avg@5", "fine Avg@5", FAULT_ACC]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -50,6 +56,10 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--limit", type=int, help="at most N cases per dataset, in id order")
     run.add_argument("--name", help="run name (default: the method name)")
     run.add_argument("--fresh", action="store_true", help="discard the run's earlier predictions")
+    run.add_argument("--jobs", type=int, default=1, help="cases to run at once (default: 1)")
+    run.add_argument("--model", default=DEFAULT_MODEL, help="agent: model (default: %(default)s)")
+    run.add_argument("--effort", default="medium", choices=EFFORTS,
+                     help="agent: effort level (default: %(default)s)")
 
     score = sub.add_parser("score", help="score an existing run")
     score.add_argument("run", help="run name, e.g. anomaly")
@@ -77,22 +87,38 @@ def _run(args, layout: DataLayout, runs_dir: Path) -> int:
     cases = {d: select_cases(layout, d, args.split, args.limit)
              for d in _datasets(args.dataset, layout)}
     total = sum(len(ids) for ids in cases.values())
-    method = METHODS[args.method](layout)
+    method = METHODS[args.method](layout, args)
     run_dir = runs_dir / (args.name or method.name)
-    print(f"{method.name} on {total} cases ({args.split} split) -> {run_dir}")
+    if hasattr(method, "transcript_dir"):
+        method.transcript_dir = run_dir / "transcripts"
+    print(f"{method.name} on {total} cases ({args.split} split) -> {run_dir}", flush=True)
     ran = []
+    every = max(1, total // 10)
 
     def progress(case_id: str, error: str | None) -> None:
         ran.append(case_id)
         if error:
-            print(f"  {case_id}: {error}", file=sys.stderr)
+            print(f"  {case_id}: {error}", file=sys.stderr, flush=True)
+        elif len(ran) % every == 0:
+            print(f"  {len(ran)} cases done, {time.perf_counter() - started:.0f} s", flush=True)
 
     started = time.perf_counter()
-    predictions = run_method(method, cases, layout, run_dir, fresh=args.fresh, progress=progress)
+    stopped = None
+    try:
+        predictions = run_method(method, cases, layout, run_dir, fresh=args.fresh, jobs=args.jobs,
+                                 progress=progress)
+    except StopRun as stop:
+        stopped = stop
+        has_any = (run_dir / PREDICTIONS_FILE).is_file()
+        predictions = load_predictions(run_dir) if has_any else pd.DataFrame(columns=["case_id"])
     print(f"ran {len(ran)} cases in {time.perf_counter() - started:.1f} s"
-          + (f" ({total - len(ran)} done earlier)" if total > len(ran) else ""))
+          + (f" ({total - len(ran)} done earlier)" if total > len(ran) and not stopped else ""))
+    if stopped is not None:
+        print(f"run stopped: {stopped}\nFinished cases are kept; run the same command again "
+              "later to continue.", file=sys.stderr)
     wanted = {case_id for ids in cases.values() for case_id in ids}
-    return _report(predictions[predictions["case_id"].isin(wanted)], layout, run_dir, args)
+    status = _report(predictions[predictions["case_id"].isin(wanted)], layout, run_dir, args)
+    return STOPPED if stopped is not None else status
 
 
 def _score(args, layout: DataLayout, runs_dir: Path) -> int:

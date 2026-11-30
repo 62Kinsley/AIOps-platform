@@ -36,6 +36,7 @@ from aiops.monitoring import traces as tracetools
 MAX_SERIES = 30  # query_metrics: series summarised per call
 MAX_SERIES_WITH_VALUES = 12  # ... of which this many come with their values
 MAX_LOG_SERVICES = 15
+MAX_APPEARED = 15  # detect_anomalies: series without a baseline listed per call
 EXAMPLE_CHARS = 300
 
 METRIC_KINDS = {
@@ -221,6 +222,7 @@ class MonitoringService:
         view = self.view(case_id)
         columns = self._columns(view, service, metric)
         scores = anomaly.score_series(view.metrics[columns])
+        appeared = anomaly.appeared_series(view.metrics[columns])
         notable = scores[scores["score"] >= anomaly.NOTABLE]
         rows = scores.head(top_k).drop(columns="series")
         summary = anomaly.service_summary(scores)
@@ -229,12 +231,17 @@ class MonitoringService:
             "case_id": view.case_id,
             "method": "robust z-score of each metric series after the alert against its own "
                       "baseline before it (90th percentile of |z|); >=3 notable, >=10 strong; "
-                      "onset_s = first of 3 consecutive samples beyond 3",
+                      "onset_s = first of 3 consecutive samples beyond 3. Scores depend on each "
+                      "baseline's noise, so compare metrics by change (after_median / baseline, "
+                      "x in top_metrics), not by score",
             "series_scored": len(scores),
             "series_anomalous": len(notable),
-            "series_skipped": len(columns) - len(scores),
+            "series_skipped": len(columns) - len(scores) - len(appeared),
             "anomalies": _records(rows),
             "services": _records(summary),
+            # no baseline, so no score: reported only after the alert
+            "appeared_after_alert": _records(appeared.head(MAX_APPEARED).drop(columns="series")),
+            "appeared_omitted": max(0, len(appeared) - MAX_APPEARED),
         }
 
     def query_metrics(self, case_id: str, *, service: str | None = None, metric: str | None = None,

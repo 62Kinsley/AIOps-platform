@@ -21,6 +21,12 @@ indicator: RCAEval scores them 0 at the metric level, here they are left out of 
 
 The chance reference ``random AC@1`` is what a uniformly random ranking of the
 candidate services scores: 1 / the number of candidates, on average.
+
+Fault type (not an RCAEval metric): a method may name the fault type it
+suspects as ``info["fault"]``, one of :data:`FAULT_TYPES`' values or ``unknown``.
+``fault acc`` is the share of cases where that is the injected fault's type; a
+case without one (a failed case) is a miss. It is blank for a method that names
+none.
 """
 
 from __future__ import annotations
@@ -41,6 +47,15 @@ AVG_K = 5
 SPLITS = ("all", "dev", "test")
 SCORES_FILE = "scores.json"
 CASES_FILE = "case_scores.csv"
+FAULT_ACC = "fault acc"
+# the type of each injected fault, as methods name it; RE3's code faults f1-f5 are "code"
+FAULT_TYPES = {"cpu": "cpu", "mem": "memory", "disk": "disk", "delay": "delay", "loss": "loss",
+               "socket": "socket"}
+
+
+def fault_type(fault: str) -> str:
+    """``mem`` -> ``memory``, ``f3`` -> ``code``: the type of an injected fault."""
+    return "code" if fault[:1] == "f" and fault[1:].isdigit() else FAULT_TYPES[fault]
 
 
 def to_service(name: str) -> str:
@@ -114,12 +129,15 @@ def score_cases(predictions: pd.DataFrame, layout: DataLayout) -> pd.DataFrame:
             candidates = set(service_ranking(blind[record.case_id].candidate_services))
             indicator = None if pd.isna(truth["indicator"]) else truth["indicator"]
             services = service_ranking(record.services)
+            info = record.info if isinstance(record.info, dict) else {}
             rows.append({
                 "case_id": record.case_id,
                 "dataset": dataset,
                 "split": splits[record.case_id],
                 "root_cause_service": truth["root_cause_service"],
                 "fault": truth["fault"],
+                "fault_type": fault_type(truth["fault"]),
+                "predicted_fault": info.get("fault"),
                 "indicator": indicator,
                 "rank": rank_of(service, services),
                 "rank_fine": (rank_of((truth["root_cause_service"], indicator),
@@ -144,7 +162,9 @@ def average_accuracy(ranks: pd.Series, k: int = AVG_K) -> float:
 
 
 def summarize(cases: pd.DataFrame, by: Sequence[str] = ("dataset",)) -> pd.DataFrame:
-    """AC@1/3/5, Avg@5 (service and metric level) and the chance reference, per group."""
+    """AC@1/3/5, Avg@5 (service and metric level), fault-type accuracy and the chance
+    reference, per group."""
+    names_faults = "predicted_fault" in cases and cases["predicted_fault"].notna().any()
     rows = []
     for key, group in cases.groupby(list(by), sort=False):
         key = key if isinstance(key, tuple) else (key,)
@@ -155,6 +175,8 @@ def summarize(cases: pd.DataFrame, by: Sequence[str] = ("dataset",)) -> pd.DataF
         row["Avg@5"] = average_accuracy(group["rank"])
         row["fine AC@1"] = accuracy(fine, 1)
         row["fine Avg@5"] = average_accuracy(fine)
+        row[FAULT_ACC] = (float((group["predicted_fault"] == group["fault_type"]).mean())
+                          if names_faults else np.nan)
         row["random AC@1"] = float(group["chance_ac1"].mean())
         row["errors"] = int(group["error"].notna().sum())
         rows.append(row)
@@ -163,7 +185,7 @@ def summarize(cases: pd.DataFrame, by: Sequence[str] = ("dataset",)) -> pd.DataF
 
 def macro_mean(summary: pd.DataFrame) -> dict:
     """Every metric averaged over the rows of a summary (datasets weigh the same)."""
-    metrics = [c for c in summary.columns if "@" in c]
+    metrics = [c for c in summary.columns if "@" in c or c == FAULT_ACC]
     return {"cases": int(summary["cases"].sum()), **summary[metrics].mean().to_dict(),
             "errors": int(summary["errors"].sum())}
 

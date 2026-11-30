@@ -8,9 +8,11 @@ summary: One service holds far more sockets than usual; new connections to or fr
 
 ## Symptoms
 
-- **Metrics.** The faulty service's `socket` count jumps at the onset (often several times its
-  baseline) and stays high. Its latency rises and errors appear at it or at its callers. CPU
-  may rise a little.
+- **Metrics.** The faulty service's `socket` count jumps at the onset (about double to several
+  times its baseline) and stays high. Its latency may rise and errors appear at it or at its
+  callers. **CPU often rises too, by a larger factor than the sockets** (the process opening
+  connections runs on the CPU), and memory a little. The socket count is what marks this
+  fault: CPU and memory faults move it by x1.5 at most.
 - **Traces.** Calls to the service slow down or fail (connection setup waits or is refused);
   if it cannot open outgoing connections, its own calls to dependencies fail.
 - **Logs.** "Too many open files", "Cannot assign requested address", "connection refused",
@@ -25,11 +27,15 @@ summary: One service holds far more sockets than usual; new connections to or fr
 
 ## Distinguish from
 
+- **CPU saturation.** A CPU hog's own sockets stay within x1.5 of their baseline. Compare
+  `change`, not anomaly scores: a quiet CPU series scores far higher for the same change.
 - **Callers that retry.** A caller of a failing service can open more connections as it
   retries. Its socket rise follows the callee's failure; check onsets and which service the
   errors name.
 - **More load.** Socket counts rise across many services together when traffic grows.
 - **Packet loss.** Errors without a socket increase point to the network (see packet-loss).
+  Hanging connections under loss can raise sockets too, but then CPU stays flat or drops and
+  tail latency rises sharply.
 
 ## Typical causes
 

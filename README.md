@@ -13,6 +13,9 @@ seven read-only tools to investigate one case ([below](#phase-2--mcp-servers)).
 **Evaluation:** `aiops-eval` scores any RCA method the way RCAEval does, with a fixed
 dev/test split and two baselines that need no LLM ([below](#evaluation-and-baselines)).
 
+**RCA agent:** an LLM agent that investigates each case through the seven tools only,
+run on Claude Code's headless mode ([below](#rca-agent)).
+
 ## Quickstart
 
 ```bash
@@ -147,12 +150,12 @@ on-call engineer would use: telemetry of the incident, and knowledge about the s
 | Server | Tool | Answers |
 |---|---|---|
 | Monitoring | `get_incident_overview` | System, alert time, window, which telemetry exists, services and their metrics, root-cause candidates |
-| | `detect_anomalies` | Metric series ranked by robust z-score against their own pre-alert baseline, with onset times and a per-service summary |
+| | `detect_anomalies` | Metric series ranked by robust z-score against their own pre-alert baseline, with onset times, change factors (after / baseline), a per-service summary, and the series that appeared only after the alert |
 | | `query_metrics` | Downsampled time series of a service's metrics, or of one metric across services |
 | | `search_logs` | Log templates whose frequency changed after the alert (new errors, restarts, services that went quiet); regex search |
 | | `query_traces` | Latency and error rate per operation and per service-to-service call, caller side vs callee side; one trace as a call tree |
 | Knowledge | `get_service_topology` | Services, who calls whom (with evidence), transitive dependencies and dependents, known background log noise |
-| | `search_runbooks` | BM25 search over 9 runbooks: triage workflow, fault propagation, and one per fault type (CPU, memory, disk, delay, loss, socket, code) |
+| | `search_runbooks` | BM25 search over 10 runbooks: triage workflow, fault propagation, telling fault types apart, and one per fault type (CPU, memory, disk, delay, loss, socket, code) |
 
 ```bash
 uv run aiops-monitoring-server                    # stdio, reads $AIOPS_DATA_DIR (or --data-dir)
@@ -218,6 +221,10 @@ metric level: the answer is the root-cause service plus its fault's indicator (c
 socket, diskio, or latency for delay and loss), and `latency-90` counts as `latency`. RE3's
 code-level faults have no indicator, so they are scored at the service level only.
 `random AC@1` is what a random ranking of the candidate services would score.
+`fault acc` is not an RCAEval metric: it is the share of cases where the method's
+`info["fault"]` names the injected fault's type (cpu, memory, disk, delay, loss, socket, or
+code for RE3's f1–f5). A failed case counts as wrong, and it is blank for methods that name
+no fault type. RE3 is code throughout, so its fault accuracy says little.
 
 **Splits.** `--split dev` takes one case per (root-cause service, fault) group, the one
 with the smallest id, and `test` is the rest (543 of the 735 cases). Tune a method on dev
@@ -273,6 +280,158 @@ What the numbers say:
 **Tests.** `tests/test_evaluation.py` covers RCAEval's scoring rules, the split, the
 runner's resume and error handling, label isolation of the method side, and the command
 line on the synthetic mirror.
+
+## RCA agent
+
+`aiops-eval run agent` investigates each case with an LLM that has only the seven MCP
+tools. It runs on Claude Code's headless mode (`claude -p`), so all it needs is a Claude
+Code login (a claude.ai subscription or an API key).
+
+```bash
+uv run aiops-eval run agent --split dev --limit 2 --jobs 2   # 2 dev cases per dataset
+uv run aiops-eval run agent --model claude-sonnet-5-5 --effort low --split dev
+```
+
+Each case gets a fresh `claude -p` process in an empty temporary directory:
+
+- `--tools ""` gives it no built-in tools: no file reading, shell or web access.
+- `--strict-mcp-config` loads only our two MCP servers, none of the account's connectors.
+- `--restricted` loads no user, project or local settings, so no hooks or plugins.
+- `--permission-mode dontAsk` denies every tool that isn't pre-approved.
+
+Afterwards the session's transcript is checked. The session must have had exactly the seven
+tools, plus `StructuredOutput`, which `--json-schema` adds to hand in the answer. It must
+also have run the requested model and called no other tool. Otherwise the case fails.
+A call to a tool name the session doesn't have, such as the right tool under the wrong
+server's prefix, runs nothing: Claude Code answers "No such tool available" and the model
+goes on. Such calls are only recorded, in the prediction's `unknown_tool_calls`.
+The answer follows a JSON schema: up to five services, each with the metric that shows the
+fault, the fault type, and the evidence. Transcripts are kept in `runs/<name>/transcripts/`
+for error analysis. The run name includes the model and effort
+(`agent-opus-5-5-medium`). The run's parameters include a hash of the prompt and one of the
+tools' code and runbooks, so a run cannot be resumed with a changed prompt or tools; give
+a changed agent a new `--name`.
+
+**Naming the fault type.** A resource fault uses up one resource, and others move with
+it: every stressor runs on the CPU, writing to disk fills the page cache (which counts as
+container memory), memory pressure pages to disk, and network faults leave resources flat.
+The first version called most disk and socket faults CPU, and most packet loss delay. CPU
+rises with almost every fault, and anomaly scores can't compare one metric with another,
+since each measures a change in units of its own baseline's noise. Three changes fixed
+most of this:
+
+- `detect_anomalies` gives every series its change factor (the median after the alert
+  over the baseline median) and lists the series that appeared only after the alert. With
+  `service=` it lists all of that service's series.
+- A `fault-types` runbook names the type from the root cause's own change factors, checked
+  in order: code first (new exceptions in its own logs, error spans in its own traces),
+  then disk (disk I/O that appeared, rose from zero, or rose about ×10,000 or more),
+  network (CPU flat and latency up: loss if p90 rose about three times as much as p50,
+  delay if they rose alike), memory against socket (marks of about ×2.5 and ×1.8), and CPU
+  last. The runbooks of the single fault types state the same thresholds.
+- The prompt adds one step: once the root cause is found, read its own series with
+  `detect_anomalies(service=...)` and follow that runbook.
+
+The evaluator scores the named type as `fault acc`. The rules were tuned on the dev split:
+
+| Dev split (192 cases) | First version | First draft of the rules | Current |
+|---|---:|---:|---:|
+| fault acc | 0.73 | 0.86 | 0.89 |
+| fine Avg@5 | 0.73 | 0.84 | 0.88 |
+| AC@1 | 0.99 | 0.99 | 0.98 |
+
+The draft set the disk mark at ×1000 and called all five RE2-TT dev memory faults disk:
+memory pressure had paged their containers to disk, raising disk I/O several hundred
+times. Disk stressors start disk I/O from nothing or raise it far more (×250,000 in
+RE2-TT), so the mark moved to ×10,000.
+
+**Results** on the test split (543 cases), with Opus 5.5 at medium effort. The first
+version ran with the prompt as first written, unchanged after seeing any of its answers.
+Its test run showed that it named fault types poorly, so the next round of work went into
+that (above), tuned on the dev split only. The current version then ran on the test split once, and nothing was changed
+after seeing the results. AC@1 and Avg@5 are the current version's; the first version's
+were within 0.01 of them.
+
+| Dataset | AC@1 | Avg@5 | fine Avg@5, first → now | fault acc, first → now | `anomaly` AC@1 |
+|---|---:|---:|---:|---:|---:|
+| RE1-OB | 0.94 | 0.98 | 0.75 → 0.74 | 0.63 → 0.69 | 0.88 |
+| RE1-SS | 0.97 | 0.99 | 0.76 → 0.78 | 0.59 → 0.75 | 0.95 |
+| RE1-TT | 0.99 | 0.99 | 0.77 → 0.78 | 0.59 → 0.67 | 0.73 |
+| RE2-OB | 1.00 | 1.00 | 0.76 → 0.98 | 0.63 → 0.95 | 0.85 |
+| RE2-SS | 1.00 | 1.00 | 0.76 → 0.90 | 0.70 → 0.80 | 0.87 |
+| RE2-TT | 1.00 | 1.00 | 0.65 → 0.94 | 0.50 → 0.92 | 0.85 |
+| RE3-OB | 1.00 | 1.00 | – | 1.00 → 1.00 | 0.60 |
+| RE3-SS | 1.00 | 1.00 | – | 0.95 → 1.00 | 0.48 |
+| RE3-TT | 1.00 | 1.00 | – | 0.95 → 1.00 | 0.68 |
+| Mean | 0.99 | 1.00 | 0.74 → 0.85 | 0.73 → 0.86 | 0.76 |
+
+- **Root cause.** The current version misses 10 cases, the first version 9, and 7 of them
+  are the same. All 10 are RE1 delay or loss faults:
+  - Five RE1-OB adservice faults were blamed on checkoutservice, with adservice second.
+  - Three RE1-SS payment loss faults were blamed on payment's caller, orders, with payment
+    second. These cases have metrics only, and without traces the two sides of the call
+    can't be told apart.
+  - In one RE1-OB and one RE1-TT loss case, the root cause wasn't in the top five.
+
+  Against the baseline, the agent ranks first the root cause of 89 cases the baseline
+  misses. It misses 3 that the baseline gets right, and both miss 7. The first version's
+  transcripts show where such fixes come from: reading the telemetry as an engineer would.
+  - It compares caller-side and callee-side latency, to place a delay or packet loss on
+    the right side of a call.
+  - It discounts callers whose error counts rose from zero.
+  - It dismisses names that are not services.
+- **Fault type.** The current version names it right in 434 of 543 cases (80%), against
+  352 (65%) before. 87 cases went from wrong to right and 5 from right to wrong. Per
+  fault type, first → now:
+  - socket: 1 → 25 of 30;
+  - packet loss: 11 → 59 of 90;
+  - memory: 76 → 84 of 90;
+  - disk: 24 → 27 of 90 (RE2: 24 → 27 of 30; RE1: 0 of 60 both times);
+  - delay: 89 → 86 of 90;
+  - CPU: 90 of 90 both times;
+  - code: 61 → 63 of 63.
+- **What's left.** Of the 109 wrong fault types, 60 are RE1 disk faults, all called CPU
+  by both versions. RE1 records no disk I/O. There a disk stressor shows as CPU rising to
+  a plateau with memory flat, just like a CPU hog. Leaving those out, the fault type is
+  right in 434 of 483 cases (90%). Next come 27 packet loss faults called delay, 20 of them
+  in RE1-OB and RE1-TT. Loss and delay share the latency indicator, so these cost no
+  metric-level points. The other 22 are scattered:
+  - memory and disk mixed up (6);
+  - socket called CPU or disk (5);
+  - delay called loss (4);
+  - loss called CPU or code (4);
+  - memory called CPU (3).
+- **Metric level.** Mean fine Avg@5 rose from 0.74 to 0.85, almost all of it on RE2
+  (from 0.65–0.76 to 0.90–0.98), where disk and socket faults now get their own
+  indicator. On RE1 the gain was mostly loss told apart from delay, which share the latency
+  indicator, and its disk faults are still called CPU, so RE1's fine score barely moved.
+- **Dev against test.** The current version scores a little lower on test than on dev:
+  fault acc is 0.89 on dev and 0.86 on test, and on RE2 cases 0.96 and 0.89. The first
+  version scored 0.73 on both. That gap is the optimism of tuning on dev: the rules fit the
+  192 dev cases somewhat better than unseen ones. Most of the gain carried over: 0.14 on
+  test, against 0.16 on dev.
+- **No sign of memorization** (checked on the first version's run). RCAEval is public, so
+  a model might know which services the benchmark tends to break. If it used that
+  knowledge, the alternatives it lists after its first choice would favour those services.
+  They don't: among the 2nd to 5th candidates, the share of the benchmark's root-cause
+  services is about the same as in the baseline's rankings (0.47 vs 0.48 on RE1-OB, 0.10
+  vs 0.10 on RE2-TT). This doesn't rule memorization out, but nothing points to it.
+- **Cost.** A case now takes 4.2 tool calls and 17 s on average, against 2.9 and 13 s
+  before: the added step reads the root cause's own series and the fault-types runbook.
+  With 2 cases at a time, the test split took 81 minutes. Claude Code's estimate at API
+  prices was $0.12 per case, $64 in all ($49 before). On a subscription none of this is
+  billed per token; it counts toward the plan's usage limits. The run stopped once at the
+  5-hour limit and resumed after it reset.
+- **Caveats.** Each case was run once per version, and an LLM's answers vary between
+  runs, so a difference of a few cases between versions means little. The fault-type work
+  went after a weakness that the first version's test run had shown, but its rules and
+  thresholds come from dev cases only. RCAEval also injects one fault at a time into an
+  otherwise quiet system, so its root causes are much easier to see than in most real
+  incidents.
+
+**Tests.** `tests/test_agent.py` runs the agent against a fake `claude` CLI. It checks the
+command line and its isolation flags, the empty working directory, the transcript checks
+(including refused calls to unknown tool names), and a run through the evaluator.
 
 ## Troubleshooting
 

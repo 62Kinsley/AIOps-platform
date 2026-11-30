@@ -60,9 +60,12 @@ def create_server(monitoring: MonitoringService | None = None) -> MCPServer:
     ) -> str:
         """Rank metric series by how abnormal they are after the alert, each against its own
         baseline before it (robust z-score: >=3 notable, >=10 strong; 'mixed' = rose and fell),
-        with when each anomaly began (onset_s) and a per-service summary. Use it to decide where
-        to look. The most anomalous service is not necessarily the cause: callers slow down
-        when a callee is slow, so compare onsets and check dependencies."""
+        with when each anomaly began (onset_s), how much it changed (change = after_median /
+        baseline), a per-service summary, and the series that appeared only after the alert
+        (no baseline, so no score). Use it to decide where to look; with service, it lists that
+        service's series, anomalous or not. Scores rank series but do not compare metrics: use
+        change for that. The most anomalous service is not necessarily the cause: callers slow
+        down when a callee is slow, so compare onsets and check dependencies."""
         return call(monitoring.detect_anomalies, case_id=case_id, service=service, metric=metric,
                     top_k=top_k)
 

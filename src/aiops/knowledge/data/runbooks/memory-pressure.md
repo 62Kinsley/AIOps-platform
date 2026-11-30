@@ -31,7 +31,13 @@ summary: One service's memory jumps or ramps up; it may slow down from garbage c
 
 - **Normal growth.** Caches and JVM heaps grow slowly in many services; a few percent over the
   window is not an anomaly. Look for the service with the largest relative change.
-- **CPU saturation.** If CPU rises first and memory stays flat, see cpu-saturation.
+- **CPU saturation.** A memory stressor raises CPU too, often by a larger factor. Memory
+  rising by about x2.5 or more is what marks this fault. If memory stays flat, see
+  cpu-saturation.
+- **Disk I/O stress.** Writing to disk fills the page cache and raises `mem` as well. If
+  `diskio` rose by x10,000 or more, from zero, or appeared after the alert, it is a disk
+  fault. Paging under memory pressure raises the service's `diskio` too, by up to about
+  x1000, and it can be the largest change in the case; that is still a memory fault.
 - **Code-level faults** can also crash a service; then exceptions, not memory growth, come
   first (see code-level-fault).
 

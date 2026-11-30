@@ -55,9 +55,10 @@ def create_server(knowledge: KnowledgeBase | None = None) -> MCPServer:
     ) -> str:
         """Search the runbooks: how CPU saturation, memory pressure, disk I/O stress, network
         delay, packet loss, socket exhaustion and code-level faults show up in metrics, logs and
-        traces, how to confirm each with the monitoring tools, and how to tell them apart; plus
-        the triage workflow and how faults propagate between services. Returns the best
-        matches with their full text (BM25 ranking)."""
+        traces, how to confirm each with the monitoring tools, and how to tell them apart
+        (fault-types: naming the fault type from the root cause's own metrics); plus the triage
+        workflow and how faults propagate between services. Returns the best matches with their
+        full text (BM25 ranking)."""
         return call(knowledge.search_runbooks, query=query, top_k=top_k)
 
     for tool in (get_service_topology, search_runbooks):

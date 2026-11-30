@@ -10,7 +10,7 @@ import pytest
 from aiops.data.dataset import BlindDataset
 from aiops.mcp_support import InvalidRequest, to_json
 from aiops.monitoring import MonitoringService, normalize_case_id
-from aiops.monitoring.anomaly import score_series
+from aiops.monitoring.anomaly import appeared_series, score_series
 from aiops.monitoring.logs import change_score, error_like, matches, templates
 from tests.conftest import CASES, INJECT_OFFSET, PLANTED_ERROR
 
@@ -50,7 +50,9 @@ def test_detect_anomalies_finds_the_planted_cpu_jump(service, planted_case_id):
     assert top["score"] > 20 and top["onset_s"] == 0
     assert out["series_anomalous"] == 1  # random noise elsewhere stays below 3
     assert out["services"][0]["service"] == "cartservice"
-    assert out["services"][0]["top_metrics"] == ["cpu up"]
+    assert top["change"] > 20  # cpu went from ~0.5 to ~20.5
+    assert out["services"][0]["top_metrics"] == [f"cpu up x{top['change']:.3g}"]
+    assert out["appeared_after_alert"] == [] and out["series_skipped"] == 0
     only_cpu = service.detect_anomalies(planted_case_id, metric="cpu", top_k=2)
     assert {a["metric"] for a in only_cpu["anomalies"]} == {"cpu"} and len(only_cpu["anomalies"]) == 2
 
@@ -206,6 +208,28 @@ def test_score_series_shift_spike_and_flat_baseline():
     assert scores.loc["c_zero", "flat_baseline"] and scores.loc["c_zero", "onset_s"] == 60
     assert scores.loc["d_mixed", "direction"] == "mixed"
     assert list(scores.index[:1]) == ["c_zero"]  # capped score, ranked first
+    assert np.isnan(scores.loc["c_zero", "change"])  # no factor of a zero baseline
+
+
+def test_change_compares_metrics_that_scores_cannot():
+    t = np.arange(-120, 120)
+    rng = np.random.default_rng(1)
+    frame = pd.DataFrame({
+        # a quiet series that triples scores far higher than a noisy one that rises tenfold
+        "svc_socket": np.where(t >= 0, 9.0, 3.0) + rng.normal(0, 0.01, len(t)),
+        "svc_cpu": np.where(t >= 0, 10.0, 1.0) * rng.uniform(0.2, 1.8, len(t)),
+        # first reported 20 s after the alert: no baseline, so no score
+        "svc_diskio": np.where(t >= 20, 1e10, np.nan),
+    }, index=t)
+    scores = score_series(frame).set_index("series")
+    assert scores.loc["svc_socket", "score"] > scores.loc["svc_cpu", "score"]
+    assert scores.loc["svc_socket", "change"] == pytest.approx(3.0, rel=0.01)
+    assert scores.loc["svc_cpu", "change"] == pytest.approx(10.0, rel=0.2)
+    assert "svc_diskio" not in scores.index
+    appeared = appeared_series(frame)
+    assert appeared.to_dict("records") == [{"series": "svc_diskio", "service": "svc",
+                                            "metric": "diskio", "first_seen_s": 20.0,
+                                            "after_median": 1e10}]
 
 
 def test_log_templates_mask_variable_parts():

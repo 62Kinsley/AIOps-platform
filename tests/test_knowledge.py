@@ -83,7 +83,7 @@ def test_names_outside_the_architecture(kb):
 def test_runbooks_parse_and_are_complete():
     index = RunbookIndex.load()
     ids = [r.id for r in index.runbooks]
-    assert len(ids) == 9
+    assert len(ids) == 10
     for runbook in index.runbooks:
         path = runbook_module.DATA_DIR / f"{runbook.id}.md"
         assert path.is_file(), "a runbook's file name must be its id"
@@ -104,6 +104,7 @@ def test_runbooks_parse_and_are_complete():
     ("new exception stack trace in logs", "code-level-fault"),
     ("which service is the root cause", "triage-workflow"),
     ("victim or cause? upstream callers", "fault-propagation"),
+    ("which fault type: cpu or socket", "fault-types"),
     ("cpu-saturation", "cpu-saturation"),
 ])
 def test_runbook_search_ranks_the_matching_runbook_first(kb, query, expected):
@@ -114,9 +115,9 @@ def test_runbook_search_ranks_the_matching_runbook_first(kb, query, expected):
 
 def test_runbook_search_edge_cases(kb):
     catalogue = kb.search_runbooks()
-    assert len(catalogue["runbooks"]) == 9 and "body" not in catalogue["runbooks"][0]
+    assert len(catalogue["runbooks"]) == 10 and "body" not in catalogue["runbooks"][0]
     nothing = kb.search_runbooks("zzzz qqqq")
-    assert nothing["results"] == [] and len(nothing["other_runbooks"]) == 9
+    assert nothing["results"] == [] and len(nothing["other_runbooks"]) == 10
     exact = kb.search_runbooks("packet-loss", top_k=1)
     assert [r["id"] for r in exact["results"]] == ["packet-loss"] and exact["results"][0]["score"] == 1000
     assert tokenize("The errors, timeouts and process") == ["error", "timeout", "process"]
@@ -127,7 +128,7 @@ def test_knowledge_files_hold_no_case_specific_data():
     raw_name = re.compile(r"re[123](ob|ss|tt)_[\w-]+_[a-z]+\d*_\d+")
     case_id = re.compile(r"RE[123]-(OB|SS|TT)-[0-9a-f]{8}")
     files = [*topology_module.DATA_DIR.glob("*.json"), *runbook_module.DATA_DIR.glob("*.md")]
-    assert len(files) == 12
+    assert len(files) == 13
     for path in files:
         text = path.read_text()
         assert not raw_name.search(text) and not case_id.search(text), path.name

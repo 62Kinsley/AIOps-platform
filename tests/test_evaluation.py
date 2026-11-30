@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -13,9 +14,11 @@ import pytest
 from aiops.data import BlindDataset
 from aiops.evaluation import cli
 from aiops.evaluation.baselines import AnomalyRanking
-from aiops.evaluation.runner import PREDICTIONS_FILE, Prediction, load_predictions, run_method
-from aiops.evaluation.scoring import (accuracy, assign_splits, average_accuracy, indicator_ranking,
-                                      rank_of, score_cases, service_ranking, summarize, to_service)
+from aiops.evaluation.runner import (PREDICTIONS_FILE, Prediction, StopRun, load_predictions,
+                                     run_method)
+from aiops.evaluation.scoring import (FAULT_ACC, accuracy, assign_splits, average_accuracy,
+                                      fault_type, indicator_ranking, rank_of, score_cases,
+                                      service_ranking, summarize, to_service)
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 
@@ -53,6 +56,26 @@ def test_summary_leaves_code_faults_out_of_the_metric_level():
     assert row["random AC@1"] == pytest.approx(0.075) and row["errors"] == 1
     by_fault = summarize(cases, by=("dataset", "fault")).set_index("fault")
     assert np.isnan(by_fault.loc["f1", "fine Avg@5"]) and by_fault.loc["f1", "AC@1"] == 0.5
+
+
+def test_fault_type_accuracy():
+    assert [fault_type(f) for f in ("cpu", "mem", "disk", "socket", "f1", "f5")] == [
+        "cpu", "memory", "disk", "socket", "code", "code"]
+    cases = pd.DataFrame({
+        "dataset": ["X"] * 4,
+        "fault": ["mem", "mem", "f2", "loss"],
+        "fault_type": ["memory", "memory", "code", "loss"],
+        "predicted_fault": ["memory", "cpu", "code", None],  # None: the case failed
+        "indicator": ["mem", "mem", None, "latency"],
+        "rank": [1.0] * 4, "rank_fine": [1.0, 1.0, np.nan, 1.0], "chance_ac1": [0.1] * 4,
+        "error": [None, None, None, "RuntimeError: boom"],
+    })
+    assert summarize(cases).iloc[0][FAULT_ACC] == 0.5  # a failed case is a miss
+    by_fault = summarize(cases, by=("dataset", "fault")).set_index("fault")[FAULT_ACC]
+    assert by_fault.to_dict() == {"mem": 0.5, "f2": 1.0, "loss": 0.0}
+    # a method that names no fault types gets no fault accuracy, rather than 0
+    assert np.isnan(summarize(cases.assign(predicted_fault=None)).iloc[0][FAULT_ACC])
+    assert np.isnan(summarize(cases.drop(columns="predicted_fault")).iloc[0][FAULT_ACC])
 
 
 def test_split_puts_one_case_per_root_cause_and_fault_in_dev():
@@ -124,6 +147,38 @@ def test_runner_records_errors_and_resumes(incident_layout, tmp_path):
     assert changed.calls == ids
 
 
+class Limited:
+    """A fake method whose account runs out after ``allowed`` cases."""
+
+    name = "limited"
+    params: dict = {}
+
+    def __init__(self, allowed):
+        self.allowed = allowed
+        self.calls = []
+        self.lock = threading.Lock()
+
+    def rank(self, case):
+        with self.lock:
+            self.calls.append(case.case_id)
+            n = len(self.calls)
+        if n > self.allowed:
+            raise StopRun("usage limit reached")
+        return Prediction(services=["frontend"])
+
+
+@pytest.mark.parametrize("jobs", [1, 2])
+def test_a_stop_ends_the_run_and_keeps_finished_cases(incident_layout, tmp_path, jobs):
+    ids = BlindDataset.open("RE2-OB", incident_layout).case_ids
+    with pytest.raises(StopRun):
+        run_method(Limited(allowed=1), {"RE2-OB": ids}, incident_layout, tmp_path, jobs=jobs)
+    kept = load_predictions(tmp_path)
+    assert len(kept) == 1 and kept["error"].isna().all()  # no case is recorded as failed
+    method = Limited(allowed=10)
+    out = run_method(method, {"RE2-OB": ids}, incident_layout, tmp_path, jobs=jobs)
+    assert len(out) == len(ids) and sorted(method.calls) == sorted(set(ids) - set(kept["case_id"]))
+
+
 def test_a_record_cut_short_by_an_interrupt_is_rerun(incident_layout, tmp_path):
     ids = BlindDataset.open("RE2-OB", incident_layout).case_ids
     run_method(Flaky(), {"RE2-OB": ids[:2]}, incident_layout, tmp_path)
@@ -157,6 +212,7 @@ def test_run_and_score_from_the_command_line(incident_layout, planted_case_id, t
     assert scores["all"]["datasets"][0]["dataset"] == "RE2-OB"
     # dev holds one case per (root cause, fault): 3 of this mirror's 4 RE2-OB cases
     assert [scores[s]["datasets"][0]["cases"] for s in ("all", "dev", "test")] == [4, 3, 1]
+    assert scores["all"]["mean"][FAULT_ACC] is None  # the baseline names no fault types
 
     # scoring a selection prints it but leaves the run's files covering the whole run
     assert cli.main(base + ["score", "anomaly", "--split", "dev"]) == 0

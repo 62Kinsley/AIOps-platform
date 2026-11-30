@@ -10,6 +10,12 @@ shift has to last for at least a tenth of the post-alert window to count,
 whereas a single spike does not. A series that moved beyond the threshold both
 ways (a spike, then a collapse) is reported as "mixed".
 
+Scores depend on how noisy each baseline is, so they rank series but do not
+compare metrics: a CPU score of 1000 and a socket score of 50 can be the same
+change. ``change`` (median after the alert / median before) puts every metric on
+one scale. Series without a baseline, first reported after the alert, cannot be
+scored; :func:`appeared_series` lists them.
+
 Times are seconds relative to the alert: the metrics frame passed in is indexed
 that way.
 """
@@ -29,7 +35,8 @@ ONSET_RUN = 3  # consecutive samples beyond NOTABLE that mark the onset
 RELATIVE_FLOOR = 0.05
 
 COLUMNS = ["series", "service", "metric", "score", "direction", "baseline", "after_median",
-           "after_peak", "onset_s", "flat_baseline"]
+           "change", "after_peak", "onset_s", "flat_baseline"]
+APPEARED_COLUMNS = ["series", "service", "metric", "first_seen_s", "after_median"]
 
 
 def score_series(metrics: pd.DataFrame) -> pd.DataFrame:
@@ -69,6 +76,7 @@ def score_series(metrics: pd.DataFrame) -> pd.DataFrame:
     onset = np.where(has_onset, after.index.to_numpy()[np.maximum(first_end - ONSET_RUN + 1, 0)], np.nan)
 
     names = [split_metric_name(c) for c in cols]
+    after_median = after.median()
     table = pd.DataFrame({
         "series": cols,
         "service": [n[0] for n in names],
@@ -76,7 +84,9 @@ def score_series(metrics: pd.DataFrame) -> pd.DataFrame:
         "score": score.to_numpy(),
         "direction": direction,
         "baseline": median.to_numpy(),
-        "after_median": after.median().to_numpy(),
+        "after_median": after_median.to_numpy(),
+        # x times the baseline; undefined for a baseline of zero (or below)
+        "change": (after_median / median.where(median > 0)).to_numpy(),
         "after_peak": peak.to_numpy(),
         "onset_s": onset,
         "flat_baseline": flat.to_numpy(),
@@ -88,6 +98,27 @@ def score_series(metrics: pd.DataFrame) -> pd.DataFrame:
     return table.drop(columns="_relative").reset_index(drop=True)
 
 
+def appeared_series(metrics: pd.DataFrame) -> pd.DataFrame:
+    """Series with no baseline that were reported after the alert (e.g. disk I/O or errors that
+    began with the incident), first seen first, with the columns in :data:`APPEARED_COLUMNS`."""
+    before = metrics.loc[metrics.index < 0].count()
+    after = metrics.loc[metrics.index >= 0]
+    cols = [c for c in metrics.columns if before[c] < MIN_BEFORE and after[c].count() >= MIN_AFTER]
+    rows = []
+    for column in cols:
+        service, metric = split_metric_name(column)
+        values = after[column].dropna()
+        rows.append({"series": column, "service": service, "metric": metric,
+                     "first_seen_s": float(values.index[0]), "after_median": float(values.median())})
+    table = pd.DataFrame(rows, columns=APPEARED_COLUMNS)
+    return table.sort_values(["first_seen_s", "series"], kind="stable").reset_index(drop=True)
+
+
+def describe(metric: str, direction: str, change: float) -> str:
+    """``cpu up x12``: a series' direction and, where defined, its change factor."""
+    return f"{metric} {direction}" + ("" if pd.isna(change) else f" x{change:.3g}")
+
+
 def service_summary(scores: pd.DataFrame) -> pd.DataFrame:
     """Per service: strongest series score, number of anomalous series, earliest onset."""
     if scores.empty:
@@ -97,12 +128,13 @@ def service_summary(scores: pd.DataFrame) -> pd.DataFrame:
     rows = []
     for service, group in scores.groupby("service", sort=False):
         hits = notable[notable["service"] == service]
+        top = hits.iloc[:3]
         rows.append({
             "service": service,
             "max_score": group["score"].max(),
             "anomalous_series": len(hits),
-            "top_metrics": [f"{m} {d}" for m, d in
-                            zip(hits["metric"].iloc[:3], hits["direction"].iloc[:3])],
+            "top_metrics": [describe(m, d, c) for m, d, c in
+                            zip(top["metric"], top["direction"], top["change"])],
             "earliest_onset_s": hits["onset_s"].min() if len(hits) else np.nan,
         })
     return (pd.DataFrame(rows).sort_values(["max_score", "service"], ascending=[False, True])

@@ -35,7 +35,8 @@ summary: Calls to and from one service take longer by a roughly constant amount 
   Queueing at a saturated callee can also make caller-side latency grow more than callee-side
   latency, so check CPU before blaming the network.
 - **Packet loss.** Loss produces mostly tail latency (p90 and above) and errors, not a constant
-  shift of the median (see packet-loss).
+  shift of the median: its `latency-90` change is several times its `latency-50` change,
+  whereas delay moves both by similar factors (see packet-loss).
 - **A slow dependency of the suspect.** If the suspect's callee has its own resource anomaly,
   the cause is further down.
 
