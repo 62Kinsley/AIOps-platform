@@ -6,7 +6,7 @@
     "RE2-OB",
     "RE3-OB"
   ],
-  "source": "Google's microservices-demo architecture. Every service-to-service call below was also observed in the pre-alert traces of RE2-OB and RE3-OB; cartservice -> redis is documented only (Redis calls are not traced).",
+  "source": "Google's microservices-demo architecture. Every service-to-service call below was also observed in the pre-alert traces of the cases that record traces; cartservice -> redis is documented only (Redis calls are not traced).",
   "services": {
     "frontend": {
       "kind": "service",

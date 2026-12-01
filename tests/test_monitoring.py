@@ -9,7 +9,8 @@ import pytest
 
 from aiops.data.dataset import BlindDataset
 from aiops.mcp_support import InvalidRequest, to_json
-from aiops.monitoring import MonitoringService, normalize_case_id
+from aiops.data.dataset import public_case_id
+from aiops.monitoring import MonitoringService, parse_case_id
 from aiops.monitoring.anomaly import appeared_series, score_series
 from aiops.monitoring.logs import change_score, error_like, matches, templates
 from tests.conftest import CASES, INJECT_OFFSET, PLANTED_ERROR
@@ -30,7 +31,7 @@ def ss_case_id(incident_layout):
 
 def test_overview(service, planted_case_id):
     out = service.incident_overview(planted_case_id)
-    assert out["case_id"] == planted_case_id
+    assert out["case_id"] == public_case_id(planted_case_id)
     assert out["system"] == "Online Boutique"
     assert out["window_s"] == [-INJECT_OFFSET, 119 - INJECT_OFFSET]
     services = {row["service"]: row for row in out["services"]}
@@ -137,16 +138,53 @@ def test_common_metrics_only_hides_columns_some_cases_lack(incident_layout, plan
 
 
 def test_case_id_checks(service, planted_case_id):
-    assert normalize_case_id(" " + planted_case_id.lower().replace("re2-ob", "re2ob") + " ") == planted_case_id
-    for bad in ("RE2-OB", "RE2-OB-xyz", "cartservice", "RE9-OB-0123abcd"):
+    digest = planted_case_id.rsplit("-", 1)[1]
+    loose = " " + planted_case_id.lower().replace("re2-ob", "re2ob") + " "
+    assert parse_case_id(loose) == ("RE2-OB", "OB", digest)
+    assert parse_case_id(f"ob-{digest.upper()}") == (None, "OB", digest)
+    for bad in ("RE2-OB", "RE2-OB-xyz", "OB-xyz", "cartservice", "RE9-OB-0123abcd", "XX-0123abcd"):
         with pytest.raises(InvalidRequest, match="is not a case id"):
             service.incident_overview(bad)
-    with pytest.raises(InvalidRequest, match="no case") as error:
-        service.incident_overview("RE2-OB-00000000")
-    # the message must not hand out the ids that do exist
-    assert not re.search(r"RE2-OB-(?!00000000)[0-9a-f]{8}", str(error.value))
+    for missing in ("RE2-OB-00000000", "OB-00000000", "TT-0123abcd"):  # no TT dataset built
+        with pytest.raises(InvalidRequest, match="no case") as error:
+            service.incident_overview(missing)
+        # the message must not hand out the ids that do exist, nor a dataset
+        assert not re.search(r"(?!00000000|0123abcd)[0-9a-f]{8}|RE[123]", str(error.value)
+                             .replace(missing, ""))
     with pytest.raises(InvalidRequest, match="not available"):
-        service.incident_overview("RE1-TT-0123abcd")  # dataset not built
+        service.incident_overview("RE1-TT-0123abcd")  # a dataset named, and not built
+
+
+def test_the_tools_name_the_case_by_its_public_id(service, planted_case_id):
+    public = public_case_id(planted_case_id)
+    assert public.startswith("OB-") and public.rsplit("-", 1)[1] == planted_case_id.rsplit("-", 1)[1]
+    assert service.incident_overview(public)["case_id"] == public
+    assert service.incident_overview(planted_case_id)["case_id"] == public  # the full id works too
+
+
+def test_nothing_a_tool_returns_names_the_dataset(service, incident_layout, planted_case_id,
+                                                   ss_case_id):
+    # a dataset hints at the answer (only RE3 has code-level faults), so no output may name it
+    from aiops.knowledge.service import KnowledgeBase
+
+    knowledge = KnowledgeBase()
+    for case_id in (planted_case_id, ss_case_id):
+        public = public_case_id(case_id)
+        outputs = [
+            service.incident_overview(public), service.detect_anomalies(public),
+            service.detect_anomalies(public, service="cartservice" if "OB" in public else "carts"),
+            service.query_metrics(public, metric="cpu"), service.search_logs(public),
+            service.search_logs(public, query="error"), service.query_traces(public),
+            knowledge.service_topology(system=public),
+            knowledge.service_topology(system=public, service="frontend" if "OB" in public
+                                       else "front-end"),
+            knowledge.search_runbooks(query="code-level fault exceptions"),
+            knowledge.search_runbooks(),
+        ]
+        for output in outputs:
+            text = to_json(output)
+            assert case_id not in text
+            assert not re.search(r"RE[123][-_ ]?(OB|SS|TT)|\bRE[123]\b", text), text[:200]
 
 
 def test_argument_errors(service, planted_case_id):

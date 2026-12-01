@@ -91,9 +91,11 @@ def load_topologies(directory: Path = DATA_DIR) -> dict[str, Topology]:
 
 
 def resolve_system(name: str, topologies: dict[str, Topology]) -> Topology:
-    """Accept 'Online Boutique', 'online-boutique', 'OB', a dataset ('RE2-OB') or a case id."""
+    """Accept 'Online Boutique', 'online-boutique', 'OB', a case id ('OB-0123abcd', or in
+    full 'RE2-OB-0123abcd') or a dataset ('RE2-OB')."""
     text = str(name).strip().lower()
-    match = re.match(r"^re[123][-_]?(ob|ss|tt)\b", text)
+    match = (re.match(r"^(ob|ss|tt)-[0-9a-f]{8}$", text)
+             or re.match(r"^re[123][-_]?(ob|ss|tt)\b", text))
     key = _ABBREVIATIONS[match[1]] if match else _ABBREVIATIONS.get(text, re.sub(r"[\s_]+", "-", text))
     if key in topologies:
         return topologies[key]
@@ -101,5 +103,5 @@ def resolve_system(name: str, topologies: dict[str, Topology]) -> Topology:
         if topology.system.lower() == text:
             return topology
     systems = ", ".join(f"{t.system} ({k})" for k, t in topologies.items())
-    raise InvalidRequest(f"unknown system {name!r}; known systems: {systems}. A dataset such as "
-                         "RE2-OB or a case id also works")
+    raise InvalidRequest(f"unknown system {name!r}; known systems: {systems}. A case id "
+                         "also works")

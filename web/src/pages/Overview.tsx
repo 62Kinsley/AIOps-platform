@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useSearchParams } from "react-router-dom";
 
 import { api, type BreakdownRow, type Comparison, type RunInfo, type SummaryRow } from "../api";
 import {
@@ -22,7 +23,10 @@ export function Overview() {
     () => api.compare([OPUS, "anomaly"], { split: "test", perGroup: null }),
     "headline",
   );
-  const [presetId, setPresetId] = useState(PRESETS[0].id);
+  // ?compare=<preset id> opens that comparison
+  const [search] = useSearchParams();
+  const asked = PRESETS.find((p) => p.id === search.get("compare"));
+  const [presetId, setPresetId] = useState(asked?.id ?? PRESETS[0].id);
   const preset = PRESETS.find((p) => p.id === presetId)!;
   const names = runs.data ? available(preset, runs.data) : [];
   const comparison = useApi<Comparison | null>(
@@ -56,12 +60,12 @@ export function Overview() {
             <StatTile
               label="Root cause ranked first"
               value={percent(opus["AC@1"])}
-              sub={`Opus 5.5, ${headline.data!.cases} test cases`}
+              sub={`Opus 5.5 (v3), ${headline.data!.cases} test cases`}
             />
             <StatTile
               label="Fault type named right"
               value={percent(opus["fault acc"])}
-              sub="Opus 5.5, test split"
+              sub="Opus 5.5 (v3); see Case ids for RE3"
             />
           </>
         )}

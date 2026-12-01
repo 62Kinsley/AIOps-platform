@@ -21,7 +21,7 @@ from aiops.monitoring.service import MonitoringService
 
 INSTRUCTIONS = """\
 Telemetry of microservice failure cases from the RCAEval benchmark: one case is one incident, \
-identified by a case id such as RE2-OB-0123abcd. Start with get_incident_overview, then \
+identified by a case id such as OB-0123abcd. Start with get_incident_overview, then \
 detect_anomalies to see what changed, then drill down with query_metrics, search_logs and \
 query_traces. All times are seconds relative to the alert (negative = before it); the window \
 before the alert is the baseline. The goal of an investigation is the root-cause service, one of \
@@ -29,7 +29,7 @@ the overview's root_cause_candidates. A service with strong anomalies can be a v
 or failing dependency, so compare onsets and follow the call graph (the Knowledge server's \
 get_service_topology) before concluding."""
 
-CaseId = Annotated[str, Field(description="Case id, e.g. RE2-OB-0123abcd")]
+CaseId = Annotated[str, Field(description="Case id, e.g. OB-0123abcd")]
 Service = Annotated[str | None, Field(
     description="Service name as listed by get_incident_overview, e.g. cartservice")]
 Start = Annotated[float | None, Field(
@@ -121,8 +121,8 @@ def create_server(monitoring: MonitoringService | None = None) -> MCPServer:
         and the callee's side: when only the caller side slows down, the time is lost between
         them (network, or a queue at an overloaded callee). Also lists operations and calls that
         appeared or stopped after the alert, with example trace ids; pass trace_id to see one
-        trace as an indented call tree. Online Boutique and Train Ticket record traces; Sock
-        Shop and RE1 cases do not."""
+        trace as an indented call tree. Not every case records traces (Sock Shop never does):
+        get_incident_overview says what a case has."""
         return call(monitoring.query_traces, case_id=case_id, service=service, operation=operation,
                     trace_id=trace_id, start=start, end=end, limit=limit)
 

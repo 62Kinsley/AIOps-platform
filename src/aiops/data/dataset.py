@@ -3,6 +3,12 @@
 Cases are opened by anonymised id from ``data/blind/<DATASET>/``, which holds
 only telemetry and ``case.json``. Nothing reachable from a :class:`BlindCase`
 names the root cause.
+
+A case id (``RE3-TT-270e8011``) names its dataset, and a dataset hints at the
+answer: only RE3 has code-level faults, only RE2 has socket exhaustion. An LLM
+that knows RCAEval can use that. So an investigator is shown the *public* id
+instead (``TT-270e8011``), which names the system only; the monitoring tools
+accept it and answer with it.
 """
 
 from __future__ import annotations
@@ -24,6 +30,12 @@ CASE_FILE = "case.json"
 CASES_DIR = "cases"
 
 
+def public_case_id(case_id: str) -> str:
+    """``RE3-TT-270e8011`` -> ``TT-270e8011``: the case id without its dataset."""
+    _, system, digest = case_id.split("-")
+    return f"{system}-{digest}"
+
+
 class BlindCase:
     """One anonymised failure case. Telemetry loads lazily, once per object."""
 
@@ -34,6 +46,11 @@ class BlindCase:
     @property
     def case_id(self) -> str:
         return self.info["case_id"]
+
+    @property
+    def public_id(self) -> str:
+        """The id an investigator sees: system and digest, not the dataset."""
+        return public_case_id(self.case_id)
 
     @property
     def dataset(self) -> str:

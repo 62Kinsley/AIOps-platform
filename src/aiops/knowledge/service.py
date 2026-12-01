@@ -67,7 +67,6 @@ class KnowledgeBase:
             services.append(row)
         return {
             "system": topology.system,
-            "datasets": list(topology.datasets),
             "source": topology.source,
             "entry_points": list(topology.entry_points),
             "services": services,

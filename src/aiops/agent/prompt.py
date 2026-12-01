@@ -81,4 +81,5 @@ def system_prompt(max_tool_calls: int) -> str:
 
 
 def task(case: BlindCase) -> str:
-    return TASK.format(case_id=case.case_id, system=case.system)
+    # the public id: the full one names the dataset, and RE3 holds only code-level faults
+    return TASK.format(case_id=case.public_id, system=case.system)

@@ -32,8 +32,8 @@ def create_server(knowledge: KnowledgeBase | None = None) -> MCPServer:
 
     def get_service_topology(
         system: Annotated[str, Field(
-            description="System name (Online Boutique, Sock Shop, Train Ticket, or OB/SS/TT), "
-                        "a dataset such as RE2-OB, or a case id")],
+            description="System name (Online Boutique, Sock Shop, Train Ticket, or OB/SS/TT) "
+                        "or a case id")],
         service: Annotated[str | None, Field(
             description="A service of that system; omit for the whole call graph")] = None,
         depth: Annotated[int, Field(ge=1, le=6,

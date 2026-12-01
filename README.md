@@ -182,9 +182,17 @@ The tool logic is plain Python, usable without MCP:
 from aiops.monitoring import MonitoringService
 from aiops.knowledge import KnowledgeBase
 
-MonitoringService().detect_anomalies("RE2-OB-0078b4ee", top_k=5)
+MonitoringService().detect_anomalies("OB-0078b4ee", top_k=5)
 KnowledgeBase().service_topology("Online Boutique", "cartservice")
 ```
+
+**Case ids the tools see.** A case's full id (`RE2-OB-0078b4ee`) names its dataset, and a
+dataset hints at the answer: only RE3 has code-level faults, and only RE2 has socket
+exhaustion. An investigator therefore gets the *public* id, `OB-0078b4ee`, which names
+the system and drops the dataset. The tools take either id and always answer with the
+public one. No tool's output names a dataset, and a test checks every tool's output for
+that. RE1 can still be recognised, as the cases that record metrics only: that is in the
+data itself.
 
 **Conventions.** Every monitoring tool takes a case id. Times in requests and results are
 seconds relative to the alert (RCAEval's inject time), negative before it; the part of a
@@ -203,7 +211,8 @@ traces of all RE2-TT and RE3-TT cases; every call records its evidence (`traces`
 general terms. A test checks that no knowledge file names a case, a case id or a label.
 
 **Tests.** `tests/test_monitoring.py` runs the five monitoring tools on a synthetic case with
-a planted incident (cartservice CPU +20, slow spans, a new error log). `tests/test_knowledge.py`
+a planted incident (cartservice CPU +20, slow spans, a new error log). It also checks that
+no tool's output names the dataset or the full case id. `tests/test_knowledge.py`
 covers topology queries and runbook ranking. `tests/test_mcp_servers.py` calls all seven tools
 through an MCP client, in process and over stdio. `tests/test_mcp_real_data.py` runs them on
 one real case per dataset, checks the size budget, and checks the topology against the
@@ -370,7 +379,9 @@ version ran with the prompt as first written, unchanged after seeing any of its 
 Its test run showed that it named fault types poorly, so the next round of work went into
 that (above), tuned on the dev split only. The current version then ran on the test split once, and nothing was changed
 after seeing the results. AC@1 and Avg@5 are the current version's; the first version's
-were within 0.01 of them.
+were within 0.01 of them. The current version's RE3 rows come from a rerun in which the
+case ids no longer named the dataset (v4, see *Case ids named the dataset* below). The
+first version's RE3 figures were measured with the old ids, and they are too high.
 
 | Dataset | AC@1 | Avg@5 | fine Avg@5, first → now | fault acc, first → now | `anomaly` AC@1 |
 |---|---:|---:|---:|---:|---:|
@@ -381,27 +392,28 @@ were within 0.01 of them.
 | RE2-SS | 1.00 | 1.00 | 0.76 → 0.90 | 0.70 → 0.80 | 0.87 |
 | RE2-TT | 1.00 | 1.00 | 0.65 → 0.94 | 0.50 → 0.92 | 0.85 |
 | RE3-OB | 1.00 | 1.00 | – | 1.00 → 1.00 | 0.60 |
-| RE3-SS | 1.00 | 1.00 | – | 0.95 → 1.00 | 0.48 |
-| RE3-TT | 1.00 | 1.00 | – | 0.95 → 1.00 | 0.68 |
-| Mean | 0.99 | 1.00 | 0.74 → 0.85 | 0.73 → 0.86 | 0.76 |
+| RE3-SS | 0.95 | 0.99 | – | 0.95 → 0.71 | 0.48 |
+| RE3-TT | 1.00 | 1.00 | – | 0.95 → 0.86 | 0.68 |
+| Mean | 0.98 | 0.99 | 0.74 → 0.85 | 0.73 → 0.82 | 0.76 |
 
-- **Root cause.** The current version misses 10 cases, the first version 9, and 7 of them
-  are the same. All 10 are RE1 delay or loss faults:
+- **Root cause.** The current version misses 11 cases, the first version 9, and 7 of them
+  are the same. Ten are RE1 delay or loss faults, and one is an RE3-SS code fault blamed on
+  front-end, with the root cause, orders, second. The ten:
   - Five RE1-OB adservice faults were blamed on checkoutservice, with adservice second.
   - Three RE1-SS payment loss faults were blamed on payment's caller, orders, with payment
     second. These cases have metrics only, and without traces the two sides of the call
     can't be told apart.
   - In one RE1-OB and one RE1-TT loss case, the root cause wasn't in the top five.
 
-  Against the baseline, the agent ranks first the root cause of 89 cases the baseline
-  misses. It misses 3 that the baseline gets right, and both miss 7. The first version's
+  Against the baseline, the agent ranks first the root cause of 88 cases the baseline
+  misses. It misses 3 that the baseline gets right, and both miss 8. The first version's
   transcripts show where such fixes come from: reading the telemetry as an engineer would.
   - It compares caller-side and callee-side latency, to place a delay or packet loss on
     the right side of a call.
   - It discounts callers whose error counts rose from zero.
   - It dismisses names that are not services.
-- **Fault type.** The current version names it right in 434 of 543 cases (80%), against
-  352 (65%) before. 87 cases went from wrong to right and 5 from right to wrong. Per
+- **Fault type.** The current version names it right in 425 of 543 cases (78%), against
+  352 (65%) before. 86 cases went from wrong to right and 13 from right to wrong. Per
   fault type, first → now:
   - socket: 1 → 25 of 30;
   - packet loss: 11 → 59 of 90;
@@ -409,13 +421,14 @@ were within 0.01 of them.
   - disk: 24 → 27 of 90 (RE2: 24 → 27 of 30; RE1: 0 of 60 both times);
   - delay: 89 → 86 of 90;
   - CPU: 90 of 90 both times;
-  - code: 61 → 63 of 63.
-- **What's left.** Of the 109 wrong fault types, 60 are RE1 disk faults, all called CPU
+  - code: 61 → 54 of 63. The 61 were measured with the old ids, which named the dataset.
+- **What's left.** Of the 118 wrong fault types, 60 are RE1 disk faults, all called CPU
   by both versions. RE1 records no disk I/O. There a disk stressor shows as CPU rising to
   a plateau with memory flat, just like a CPU hog. Leaving those out, the fault type is
-  right in 434 of 483 cases (90%). Next come 27 packet loss faults called delay, 20 of them
+  right in 425 of 483 cases (88%). Next come 27 packet loss faults called delay, 20 of them
   in RE1-OB and RE1-TT. Loss and delay share the latency indicator, so these cost no
-  metric-level points. The other 22 are scattered:
+  metric-level points. Then 9 RE3 code faults are called memory (6) or socket (3). The
+  other 22 are scattered:
   - memory and disk mixed up (6);
   - socket called CPU or disk (5);
   - delay called loss (4);
@@ -425,17 +438,38 @@ were within 0.01 of them.
   (from 0.65–0.76 to 0.90–0.98), where disk and socket faults now get their own
   indicator. On RE1 the gain was mostly loss told apart from delay, which share the latency
   indicator, and its disk faults are still called CPU, so RE1's fine score barely moved.
-- **Dev against test.** The current version scores a little lower on test than on dev:
-  fault acc is 0.89 on dev and 0.86 on test, and on RE2 cases 0.96 and 0.89. The first
+- **Dev against test.** The current version scores a little lower on test than on dev.
+  Both runs used the old ids, so compare RE2, which the fix doesn't touch: fault acc 0.96
+  on dev and 0.89 on test (0.89 and 0.86 over all datasets). The first
   version scored 0.73 on both. That gap is the optimism of tuning on dev: the rules fit the
   192 dev cases somewhat better than unseen ones. Most of the gain carried over: 0.14 on
   test, against 0.16 on dev.
-- **No sign of memorization** (checked on the first version's run). RCAEval is public, so
-  a model might know which services the benchmark tends to break. If it used that
-  knowledge, the alternatives it lists after its first choice would favour those services.
-  They don't: among the 2nd to 5th candidates, the share of the benchmark's root-cause
-  services is about the same as in the baseline's rankings (0.47 vs 0.48 on RE1-OB, 0.10
-  vs 0.10 on RE2-TT). This doesn't rule memorization out, but nothing points to it.
+- **No sign of memorized root causes** (checked on the first version's run). RCAEval is
+  public, so a model might know which services the benchmark tends to break. If it used
+  that knowledge, the alternatives it lists after its first choice would favour those
+  services. They don't: among the 2nd to 5th candidates, the share of the benchmark's
+  root-cause services is about the same as in the baseline's rankings (0.47 vs 0.48 on
+  RE1-OB, 0.10 vs 0.10 on RE2-TT). The model did use what it knows of the benchmark's
+  design, though, once the case id told it the dataset (next).
+- **Case ids named the dataset (fixed in v4).** The dashboard's replay view showed it. A
+  case id such as `RE3-TT-270e8011` named its dataset, and only RE3 has code-level faults.
+  - Some answers said so outright: "I am also relying on my recollection that RE3 cases
+    in this benchmark are code faults; the case data does not say so". That happened in 2
+    of the current version's 90 RE3 answers and in 4 of the 27 without logs and traces.
+    Sonnet and Haiku never did.
+  - The tools now show only the public id (`TT-270e8011`), and no tool's text names a
+    dataset (*Case ids the tools see* above).
+  - Rerun on all 63 RE3 test cases (v4: prompt unchanged, tools a42d2e29): Opus names 54
+    of them code, against 63 before. It lost 9 and gained none (exact sign test,
+    p = 0.004), calling them memory (6) or socket (3), and 6 of the 9 had read the logs.
+    It still ranks the root cause first in 62 of 63, and no answer mentions the benchmark
+    any more.
+  - RE1 and RE2 were not rerun. There the dataset only narrows the fault types (RE1 has no
+    socket or code faults), and RE1 shows anyway as the cases with metrics only. One
+    first-version answer, on RE2-TT, cited the benchmark, about which services it tends to
+    break.
+  - The rerun took 144 cases and $16, including the model comparison's and the ablation's
+    RE3 cases (next section).
 - **Cost.** A case now takes 4.2 tool calls and 17 s on average, against 2.9 and 13 s
   before: the added step reads the root cause's own series and the fault-types runbook.
   With 2 cases at a time, the test split took 81 minutes. Claude Code's estimate at API
@@ -460,34 +494,38 @@ How much of the agent's accuracy comes from the model, and how much from each ki
 tool? Both were measured on a smaller test set, `--split test --per-group 1`: one test
 case per root cause and fault, 192 cases (RE1 75, RE2 90, RE3 27). Every run used the
 current version's prompt and tools unchanged, and nothing was tuned on these results.
-The Opus figures come from its test-split run above. On these 192 cases it scores AC@1
-0.99, fine Avg@5 0.86 and fault acc 0.88, close to its scores on the whole test split.
-`aiops-eval compare` reproduces the tables. Scores are means over datasets, and costs are
-Claude Code's estimates at API prices.
+The Opus figures come from its test-split run above. `aiops-eval compare` reproduces the
+tables. Scores are means over datasets, and costs are Claude Code's estimates at API
+prices.
+
+RE3 figures come from the v4 rerun, whose case ids don't name the dataset. RE1 and RE2
+figures come from the first runs, since the fix doesn't touch them. The runbook and
+topology ablations are the exception: they ran on the old ids only, against the old Opus
+run, so their rows compare like with like (both name all RE3 code faults).
 
 **Models**, each at medium effort:
 
 | Model | AC@1 | Avg@5 | fine Avg@5 | fault acc | Tool calls | Seconds | $ per case |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Opus 5.5 | 0.99 | 0.99 | 0.86 | 0.88 | 4.4 | 18 | 0.121 |
-| Sonnet 5.5 | 0.94 | 0.97 | 0.85 | 0.70 | 3.0 | 7 | 0.038 |
-| Haiku 5.5 | 0.95 | 0.98 | 0.85 | 0.65 | 7.1 | 12 | 0.0045 |
+| Opus 5.5 | 0.97 | 0.99 | 0.86 | 0.79 | 4.4 | 18 | 0.121 |
+| Sonnet 5.5 | 0.95 | 0.97 | 0.85 | 0.65 | 2.9 | 7 | 0.038 |
+| Haiku 5.5 | 0.96 | 0.98 | 0.85 | 0.64 | 7.2 | 12 | 0.0045 |
 | `anomaly` baseline | 0.77 | 0.92 | 0.74 | – | – | 0.02 | – |
 
-- **Root cause.** The smaller models find almost as many. Sonnet misses 6 cases that Opus
-  gets right and gets 1 that Opus misses; Haiku misses 5 and gets 1. Neither difference is
-  significant (exact sign test, p = 0.13 and 0.22). At the metric level the three models
-  are level.
-- **Fault type.** Here the smaller models fall behind, almost all of it on RE3's
-  code-level faults. Opus names all 27 of them code, Sonnet 14 and Haiku 11. The others
-  get called disk, memory or socket faults.
-  - Sonnet makes fewer calls. It skipped the logs in 9 of the 27 RE3 cases, so it never
-    saw the new exceptions, and misnamed 8 of them. Of the 18 where it read the logs, it
-    misnamed 5.
-  - Haiku makes more calls than Opus and read the logs in 22 of the 27 cases, but it still
-    misnamed 11 of those.
-  - On RE1 the three models name the type equally well (0.71). On RE2 Opus is a little
-    better (0.92, against 0.86 and 0.87).
+- **Root cause.** The smaller models find almost as many. Sonnet and Haiku each miss 5
+  cases that Opus gets right and get 2 that Opus misses. That is not significant (exact
+  sign test, p = 0.45). At the metric level the three models are level.
+- **Fault type.** Here the smaller models fall behind: each gets 21 cases wrong that Opus
+  gets right, and 6 the other way (p = 0.006). Most of the gap is RE3's code-level faults.
+  Opus names 20 of the 27 code, Sonnet 11 and Haiku 10. The others get called disk,
+  memory, socket or CPU faults. How the logs were used makes most of the difference:
+  - Opus read them in 24 of the 27 cases and misnamed 4 of those.
+  - Sonnet read them in 13. It misnamed all 14 cases where it didn't, and 2 where it did.
+  - Haiku read them in 21 but misnamed 11 of those.
+
+  On RE1 the three models name the type equally well (0.71). On RE2 Opus is a little
+  better (0.92, against 0.86 and 0.87). With the old ids the gap on RE3 looked larger
+  (27 against 14 and 11): only Opus had used the dataset name.
 - **Cost.** Sonnet costs a third as much as Opus and is 2.4 times as fast. Haiku costs
   under 4% as much. Where the root-cause service is all that's needed, a smaller model
   gives nearly the same accuracy for a fraction of the cost.
@@ -500,7 +538,7 @@ nor traces, so the last row leaves it out.
 |---|---:|---:|---:|---:|---|
 | Runbooks (`search_runbooks`) | 192 | 0.99 → 0.99 | 0.86 → 0.77 | 0.88 → 0.75 | 1 / 1; 35 / 2 |
 | Topology (`get_service_topology`) | 192 | 0.99 → 0.98 | 0.86 → 0.87 | 0.88 → 0.88 | 1 / 0; 4 / 5 |
-| Logs and traces (`search_logs`, `query_traces`) | 117 | 1.00 → 0.98 | 0.96 → 0.96 | 0.96 → 0.86 | 2 / 0; 7 / 2 |
+| Logs and traces (`search_logs`, `query_traces`) | 117 | 0.98 → 0.96 | 0.96 → 0.96 | 0.82 → 0.67 | 2 / 0; 11 / 3 |
 
 - **The runbooks hold the fault-type knowledge.** Without them the agent finds the root
   cause as before, but it names the fault type no better than the first version did: 130
@@ -516,23 +554,32 @@ nor traces, so the last row leaves it out.
   `get_service_topology` in only 2% of the cases. The overview already lists the
   candidate services, and RCAEval's faults show plainly in the faulty service's own
   metrics. Systems with longer call chains may need it more.
-- **Logs and traces help name code-level faults.** Without them the agent still finds the
-  root cause of 115 of the 117 cases from the metrics alone. But it calls 5 of the 27 RE3
-  code faults memory or socket faults. Those faults made the service's memory climb or
-  its open sockets pile up, which looks like a resource fault, and only the logs show the
-  new exceptions. On RE2 the fault type is unchanged (0.92).
+- **Logs and traces name the code-level faults.** Without them the agent still finds the
+  root cause of 114 of the 117 cases from the metrics alone. But it names only 12 of the
+  27 RE3 code faults code, against 20 with them (9 lost, 1 gained, p = 0.02). It calls
+  the rest memory, socket, disk or loss faults. Those faults made the service's memory
+  climb or its open sockets pile up, which looks like a resource fault, and only the logs
+  show the new exceptions. On RE2 the fault type is unchanged (83 of 90 either way).
+  - With the old ids the effect looked far smaller (22 of 27 still named code without
+    logs).
+  - Without the logs, the agent had filled in the answer from the dataset name: 4 of its
+    27 answers said so.
 - **The model or the tools?** The root cause comes from the LLM's reading of the
   monitoring data, mostly the anomaly detector's output. None of the tools taken away
   here is needed for it. Every model and every ablation reaches AC@1 0.94 or more,
   against 0.77 for the same anomaly scores ranked without an LLM. Naming the fault type
-  needs both the larger model and the runbook rules.
-  Opus's fault acc is 0.18–0.23 above the smaller models', mostly on code faults, and the
-  runbooks are worth 0.13.
+  needs the larger model, the runbook rules and the logs:
+  - Opus's fault acc is 0.14–0.15 above the smaller models' (0.79 against 0.65 and 0.64),
+    mostly on code faults.
+  - The runbooks are worth 0.13.
+  - The logs decide 8 of RE3's 27 code faults.
 - **Caveats.** Each configuration ran once, on 192 cases (117 for logs and traces), so
-  only the large differences are clear: the runbooks' effect on the fault type
-  (p ≈ 10⁻⁸) and the smaller models' fault type (p < 0.001). The 5 code faults lost
-  without logs all went the same way (p = 0.06 within RE3). The other differences are
-  within noise.
+  only the large differences are clear:
+  - the runbooks' effect on the fault type (p ≈ 10⁻⁸);
+  - the smaller models' fault type (p = 0.006);
+  - the logs' effect on code faults (p = 0.02).
+
+  The other differences are within noise.
 - **Cost of this study.** The five new runs took 885 cases. Claude Code's estimate at API
   prices was $64 in all, $0.87 of it for Haiku. They took 5.5 hours, 3.5 of them spent
   waiting for the 5-hour limit to reset.
@@ -542,9 +589,11 @@ nor traces, so the last row leaves it out.
 A web dashboard over the runs: React and TypeScript in `web/`, a FastAPI service in
 `src/aiops/dashboard/`, and PostgreSQL. It has four pages.
 
-- **Overview:** headline figures, then the model comparison, the ablations, or the agent's
-  versions side by side. It shows scores, cost per case, the scores per fault type and per
-  dataset, and the runs in the database. Every chart switches to its table.
+- **Overview:** headline figures, then one comparison side by side: the models, the
+  ablations, RE3 before and after the case-id fix, or the agent's versions. It shows
+  scores, cost per case, the scores per fault type and per dataset, and the runs in the
+  database. Every chart switches to its table. `?compare=case-ids` opens a comparison
+  directly.
 - **Cases:** every case with its ground truth and what up to three runs answered. Filter by
   dataset, split, fault type, or where the runs disagree.
 - **Case replay:** the chosen runs' investigations of one case, side by side, step by
