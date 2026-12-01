@@ -17,6 +17,11 @@ model, and called nothing else, or the case fails. A call to a tool name the
 session does not have (say, the right tool under the wrong server's prefix) runs
 nothing: Claude Code answers it with "No such tool available" and the model goes
 on. Such calls are recorded in the prediction, not failed.
+
+For ablations, ``without`` takes some of the seven away (``--disallowedTools``
+removes them from the session). The prompt stays as it is, so it may still name
+a tool that is gone; a call to one is refused the same way and recorded. The
+check then expects exactly the tools that are left.
 """
 
 from __future__ import annotations
@@ -29,6 +34,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +51,8 @@ SERVERS = {
     "aiops-knowledge": ["get_service_topology", "search_runbooks"],
 }
 TOOLS = frozenset(f"mcp__{server}__{tool}" for server, tools in SERVERS.items() for tool in tools)
+# get_incident_overview -> mcp__aiops-monitoring__get_incident_overview
+FULL_NAMES = {tool: f"mcp__{server}__{tool}" for server, tools in SERVERS.items() for tool in tools}
 # Added by --json-schema: the model hands in its final answer with it. It reads nothing.
 ANSWER_TOOL = "StructuredOutput"
 BUNDLED_CLI = ".vscode/extensions/anthropic.claude-code-*/resources/native-binary/claude"
@@ -98,20 +106,31 @@ class ClaudeCodeAgent:
     def __init__(self, layout: DataLayout | None = None, *, model: str = DEFAULT_MODEL,
                  effort: str | None = "medium", max_tool_calls: int = 20,
                  timeout_s: float = 900.0, common_metrics_only: bool = False,
-                 claude_bin: str | None = None):
+                 without: Iterable[str] = (), claude_bin: str | None = None):
         self.layout = layout or DataLayout.default()
         self.model = model
         self.effort = effort
         self.max_tool_calls = max_tool_calls
         self.timeout_s = timeout_s
         self.common_metrics_only = common_metrics_only
+        # tools taken away for an ablation, by their names without the server prefix
+        self.without = sorted(set(without))
+        unknown = sorted(set(self.without) - set(FULL_NAMES))
+        if unknown:
+            raise ValueError(f"no such tools: {', '.join(unknown)}; the seven are "
+                             f"{', '.join(FULL_NAMES)}")
+        self.removed = sorted(FULL_NAMES[tool] for tool in self.without)
+        self.tools = TOOLS - set(self.removed)  # what the session must have
         self.claude_bin = claude_bin or find_claude()
         # where to keep each session's stream-json transcript, e.g. <run dir>/transcripts
         self.transcript_dir: Path | None = None
-        self.name = f"agent-{model.removeprefix('claude-')}" + (f"-{effort}" if effort else "")
+        self.name = (f"agent-{model.removeprefix('claude-')}" + (f"-{effort}" if effort else "")
+                     + (f"-without-{'-'.join(self.without)}" if self.without else ""))
         self.params = {"backend": "claude-code", "model": model, "effort": effort,
                        "max_tool_calls": max_tool_calls, "common_metrics_only": common_metrics_only,
                        "prompt": PROMPT_VERSION, "tools": tools_version()}
+        if self.without:  # absent otherwise, so that runs of all seven tools still resume
+            self.params["without"] = self.without
 
     def rank(self, case: BlindCase) -> Prediction:
         with tempfile.TemporaryDirectory(prefix="aiops-agent-") as tmp:
@@ -148,6 +167,7 @@ class ClaudeCodeAgent:
                "--tools", "", "--restricted",
                "--strict-mcp-config", "--mcp-config", str(config),
                "--allowedTools", *(f"mcp__{server}" for server in SERVERS),
+               *(["--disallowedTools", *self.removed] if self.removed else []),
                "--permission-mode", "dontAsk", "--permission-prompts", "none",
                "--no-session-persistence", "--output-format", "stream-json", "--verbose"]
         if self.effort:
@@ -188,18 +208,19 @@ class ClaudeCodeAgent:
                 raise UsageLimit(report[:300])
         if init is None:
             raise AgentError("the session did not start: " + (stderr.strip()[-300:] or "no output"))
+        expected = "the seven" if not self.removed else f"the {len(self.tools)} left of the seven"
         tools = set(init.get("tools") or []) - {ANSWER_TOOL}
-        if tools != TOOLS:
-            raise AgentError(f"the session's tools were not the seven: extra {sorted(tools - TOOLS)}, "
-                             f"missing {sorted(TOOLS - tools)}")
+        if tools != self.tools:
+            raise AgentError(f"the session's tools were not {expected}: "
+                             f"extra {sorted(tools - self.tools)}, missing {sorted(self.tools - tools)}")
         if init.get("model") != self.model:
             raise AgentError(f"the session ran {init.get('model')}, not {self.model}")
         # Calls Claude Code refused because the session has no such tool ran nothing.
         misnamed = [c["tool"] for c in calls if c["id"] in unknown]
         calls = [c for c in calls if c["id"] not in unknown]
-        stray = sorted({c["tool"] for c in calls} - TOOLS - {ANSWER_TOOL})
+        stray = sorted({c["tool"] for c in calls} - self.tools - {ANSWER_TOOL})
         if stray:
-            raise AgentError(f"the session called tools outside the seven: {stray}")
+            raise AgentError(f"the session called tools outside {expected}: {stray}")
         calls = [c for c in calls if c["tool"] != ANSWER_TOOL]
         if result is None:
             raise AgentError("the session ended without a result: " + stderr.strip()[-300:])

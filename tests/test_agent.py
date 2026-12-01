@@ -23,7 +23,14 @@ mode = os.environ.get("FAKE_CLAUDE_MODE", "ok")
 with open(os.environ["FAKE_CLAUDE_LOG"], "w") as log:
     json.dump({"argv": sys.argv[1:], "cwd_files": os.listdir("."),
                "claude_env": sorted(k for k in os.environ if k.startswith("CLAUDE"))}, log)
-tools = @TOOLS@ + ["StructuredOutput"] + (["Read"] if mode == "extra-tool" else [])
+denied = []  # --disallowedTools takes tools out of the session
+if "--disallowedTools" in sys.argv and mode != "deny-ignored":
+    for arg in sys.argv[sys.argv.index("--disallowedTools") + 1:]:
+        if arg.startswith("--"):
+            break
+        denied.append(arg)
+tools = ([t for t in @TOOLS@ if t not in denied] + ["StructuredOutput"]
+         + (["Read"] if mode == "extra-tool" else []))
 model = sys.argv[sys.argv.index("--model") + 1]
 def emit(message):
     print(json.dumps(message))
@@ -35,17 +42,16 @@ if mode == "limit":  # what Claude Code 2.1.332 printed when the 5-hour limit wa
     sys.exit(1)
 calls = [{"type": "tool_use", "id": "toolu_1", "name": "mcp__aiops-monitoring__detect_anomalies",
           "input": {"case_id": "X", "service": "cartservice"}}]
-refusal = {"stray-call": "Permission to use Bash has been denied.",
-           # what Claude Code answered when the model put a tool under the wrong server
-           "misnamed-call": "<tool_use_error>Error: No such tool available: "
-                            "mcp__aiops-monitoring__search_runbooks</tool_use_error>"}.get(mode)
-if mode == "stray-call":
-    calls.append({"type": "tool_use", "id": "toolu_2", "name": "Bash", "input": {"command": "ls"}})
-if mode == "misnamed-call":
-    calls.append({"type": "tool_use", "id": "toolu_2", "name": "mcp__aiops-monitoring__search_runbooks",
-                  "input": {"query": "fault-types"}})
+refused = {"stray-call": "Bash",
+           "misnamed-call": "mcp__aiops-monitoring__search_runbooks",  # under the wrong server
+           "removed-call": "mcp__aiops-knowledge__search_runbooks"}.get(mode)  # taken away
+if refused:
+    calls.append({"type": "tool_use", "id": "toolu_2", "name": refused, "input": {}})
+    # what Claude Code answered: a denial for a built-in tool, or for a name the session lacks
+    refusal = ("Permission to use Bash has been denied." if refused == "Bash" else
+               f"<tool_use_error>Error: No such tool available: {refused}</tool_use_error>")
 emit({"type": "assistant", "message": {"content": calls}})
-if refusal:
+if refused:
     emit({"type": "user", "message": {"content": [
         {"type": "tool_result", "tool_use_id": "toolu_2", "is_error": True, "content": refusal}]}})
 if mode == "error":
@@ -114,6 +120,9 @@ def test_one_case_runs_in_an_isolated_session(incident_layout, case, fake_claude
     assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
     allowed = argv[argv.index("--allowedTools") + 1:argv.index("--allowedTools") + 3]
     assert allowed == ["mcp__aiops-monitoring", "mcp__aiops-knowledge"]
+    assert "--disallowedTools" not in argv
+    # no ablation: the parameters are those of earlier runs, which can still resume
+    assert "without" not in agent.params
     assert argv[argv.index("--model") + 1] == DEFAULT_MODEL
     assert "at most 20 tool calls" in argv[argv.index("--system-prompt") + 1]
     assert started["cwd_files"] == []  # nothing to read in the working directory
@@ -140,6 +149,31 @@ def test_a_call_to_a_tool_the_session_lacks_is_recorded_not_failed(incident_layo
     info = ClaudeCodeAgent(incident_layout, claude_bin=str(fake_claude[0])).rank(case).info
     assert info["unknown_tool_calls"] == ["mcp__aiops-monitoring__search_runbooks"]
     assert info["calls"] == ["detect_anomalies(service=cartservice)"] and info["tool_calls"] == 1
+
+
+def test_an_ablation_takes_tools_away(incident_layout, case, fake_claude, monkeypatch):
+    path, log = fake_claude
+    agent = ClaudeCodeAgent(incident_layout, claude_bin=str(path),
+                            without=["search_runbooks", "get_service_topology"])
+    assert agent.name == "agent-opus-5-5-medium-without-get_service_topology-search_runbooks"
+    assert agent.params["without"] == ["get_service_topology", "search_runbooks"]
+    assert agent.params["prompt"] == PROMPT_VERSION  # the prompt stays as it is
+    # the model calls a tool that is gone: refused, and recorded
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "removed-call")
+    info = agent.rank(case).info
+    argv = json.loads(log.read_text())["argv"]
+    denied = argv[argv.index("--disallowedTools") + 1:argv.index("--disallowedTools") + 3]
+    assert denied == ["mcp__aiops-knowledge__get_service_topology",
+                      "mcp__aiops-knowledge__search_runbooks"]
+    assert info["unknown_tool_calls"] == ["mcp__aiops-knowledge__search_runbooks"]
+    assert info["tool_calls"] == 1
+
+    # a session that still has a tool it should not have fails
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "deny-ignored")
+    with pytest.raises(AgentError, match=r"not the 5 left of the seven: extra \['mcp__aiops-know"):
+        agent.rank(case)
+    with pytest.raises(ValueError, match="no such tools: grep"):
+        ClaudeCodeAgent(incident_layout, claude_bin=str(path), without=["grep"])
 
 
 @pytest.mark.parametrize("mode, message", [
@@ -188,3 +222,11 @@ def test_the_agent_runs_through_the_evaluator(incident_layout, fake_claude, tmp_
     # the fake always answers "cpu": right on the planted cpu case, so the accuracy is scored
     scores = json.loads((run_dir / "scores.json").read_text())
     assert 0 < scores["all"]["mean"][FAULT_ACC] <= 1
+
+    # an ablation from the command line: its own run, with the tools it lacked recorded
+    assert cli.main(base + ["run", "agent", "-d", "RE2-OB", "--limit", "1",
+                            "--without", "search_logs", "query_traces"]) == 0
+    meta = json.loads((tmp_path / "agent-opus-5-5-medium-without-query_traces-search_logs"
+                       / "run.json").read_text())
+    assert meta["params"]["without"] == ["query_traces", "search_logs"]
+    assert cli.main(base + ["run", "anomaly", "--without", "search_logs"]) == 1

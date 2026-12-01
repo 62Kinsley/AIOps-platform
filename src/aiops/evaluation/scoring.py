@@ -104,13 +104,23 @@ def assign_splits(labels: pd.DataFrame) -> pd.Series:
 
 
 def select_cases(layout: DataLayout, dataset: str, split: str = "all",
-                 limit: int | None = None) -> list[str]:
-    """Case ids of one dataset's split, in id order; the first ``limit`` of them if given."""
+                 limit: int | None = None, per_group: int | None = None) -> list[str]:
+    """Case ids of one dataset's split, in id order.
+
+    ``per_group`` keeps the first N cases of each (root-cause service, fault) group, so
+    that every root cause and fault weighs the same: with 1, ``all`` gives the dev split
+    and ``test`` a subset of the test split built the same way. ``limit`` then keeps the
+    first N cases.
+    """
     if split not in SPLITS:
         raise ValueError(f"unknown split {split!r}; choose from {', '.join(SPLITS)}")
     labels = load_labels(layout.labels, dataset)
-    ids = labels.index if split == "all" else labels.index[assign_splits(labels) == split]
-    ids = sorted(ids)
+    if split != "all":
+        labels = labels[assign_splits(labels) == split]
+    labels = labels.sort_index()
+    if per_group:
+        labels = labels[labels.groupby(["root_cause_service", "fault"]).cumcount() < per_group]
+    ids = list(labels.index)
     return ids[:limit] if limit else ids
 
 

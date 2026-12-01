@@ -16,6 +16,9 @@ dev/test split and two baselines that need no LLM ([below](#evaluation-and-basel
 **RCA agent:** an LLM agent that investigates each case through the seven tools only,
 run on Claude Code's headless mode ([below](#rca-agent)).
 
+**Model comparison and ablations:** the same agent on smaller models and with tools taken
+away, to see where its accuracy comes from ([below](#model-comparison-and-ablations)).
+
 ## Quickstart
 
 ```bash
@@ -211,6 +214,7 @@ the way RCAEval does.
 uv run aiops-eval run anomaly                            # every built dataset, 735 cases (~15 s)
 uv run aiops-eval run anomaly -d RE2-OB --split dev --limit 5
 uv run aiops-eval score anomaly --split test --by-fault  # re-score a finished run
+uv run aiops-eval compare anomaly anomaly-common --split test --per-group 1
 ```
 
 **Scores.** Per dataset, AC@k is the share of cases whose root cause is in the method's
@@ -229,7 +233,9 @@ no fault type. RE3 is code throughout, so its fault accuracy says little.
 **Splits.** `--split dev` takes one case per (root-cause service, fault) group, the one
 with the smallest id, and `test` is the rest (543 of the 735 cases). Tune a method on dev
 and report test. The evaluator makes the split from the labels; a method only ever sees
-the case in front of it.
+the case in front of it. `--per-group N` keeps the first N cases of each group, so
+`--split test --per-group 1` is a smaller test set built the way dev is: 192 cases, each
+root cause and fault once. `--limit N` keeps the first N cases of each dataset.
 
 **Runs.** A run lives in `$AIOPS_DATA_DIR/runs/<name>/`. `predictions.jsonl` gets one line
 per case as it finishes, so an interrupted run resumes. A case whose method raised counts
@@ -237,7 +243,9 @@ as a miss and runs again next time. Scoring adds `scores.json` (summaries for al
 and test) and `case_scores.csv`, which contain the ground truth, so keep agents away from
 `runs/` as from `labels/`. A method has
 a `name`, `params` and `rank(case) -> Prediction`. The runner and the baselines never
-import the labels module, and a test checks that.
+import the labels module, and a test checks that. `compare` scores several runs side by
+side on the selected cases they all have, with each run's tool calls, time and cost per
+case. `--per-dataset` and `--by-fault` break its scores down.
 
 **Baselines** (test split, 543 cases). `anomaly` ranks services by their most anomalous
 metric series, using the robust z-score behind `detect_anomalies`. `anomaly-common` does
@@ -277,9 +285,9 @@ What the numbers say:
   through another metric than its fault's indicator. Over all RE2-TT cases, the fine
   Avg@5 is 0.17 for memory faults and 0.29 for socket faults.
 
-**Tests.** `tests/test_evaluation.py` covers RCAEval's scoring rules, the split, the
-runner's resume and error handling, label isolation of the method side, and the command
-line on the synthetic mirror.
+**Tests.** `tests/test_evaluation.py` covers RCAEval's scoring rules, the split and the
+per-group selection, the runner's resume and error handling, label isolation of the
+method side, and the command line (`run`, `score`, `compare`) on the synthetic mirror.
 
 ## RCA agent
 
@@ -290,6 +298,7 @@ Code login (a claude.ai subscription or an API key).
 ```bash
 uv run aiops-eval run agent --split dev --limit 2 --jobs 2   # 2 dev cases per dataset
 uv run aiops-eval run agent --model claude-sonnet-5-5 --effort low --split dev
+uv run aiops-eval run agent --without search_runbooks --split test --per-group 1  # ablation
 ```
 
 Each case gets a fresh `claude -p` process in an empty temporary directory:
@@ -311,6 +320,13 @@ for error analysis. The run name includes the model and effort
 (`agent-opus-5-5-medium`). The run's parameters include a hash of the prompt and one of the
 tools' code and runbooks, so a run cannot be resumed with a changed prompt or tools; give
 a changed agent a new `--name`.
+
+**Ablations.** `--without TOOL ...` takes some of the seven tools away. Claude Code's
+`--disallowedTools` removes them from the session, and the check then expects exactly the
+tools that are left. The prompt stays as it is, so it may name a tool that is gone. A
+call to one is refused like a misnamed one and recorded. The run's name and parameters
+record what was taken away (`agent-opus-5-5-medium-without-search_runbooks`). Without
+`--without`, the command and the parameters are those of the seven-tool agent.
 
 **Naming the fault type.** A resource fault uses up one resource, and others move with
 it: every stressor runs on the CPU, writing to disk fills the page cache (which counts as
@@ -431,7 +447,91 @@ were within 0.01 of them.
 
 **Tests.** `tests/test_agent.py` runs the agent against a fake `claude` CLI. It checks the
 command line and its isolation flags, the empty working directory, the transcript checks
-(including refused calls to unknown tool names), and a run through the evaluator.
+(including refused calls to unknown tool names), an ablation's tool set, and a run through
+the evaluator.
+
+## Model comparison and ablations
+
+How much of the agent's accuracy comes from the model, and how much from each kind of
+tool? Both were measured on a smaller test set, `--split test --per-group 1`: one test
+case per root cause and fault, 192 cases (RE1 75, RE2 90, RE3 27). Every run used the
+current version's prompt and tools unchanged, and nothing was tuned on these results.
+The Opus figures come from its test-split run above. On these 192 cases it scores AC@1
+0.99, fine Avg@5 0.86 and fault acc 0.88, close to its scores on the whole test split.
+`aiops-eval compare` reproduces the tables. Scores are means over datasets, and costs are
+Claude Code's estimates at API prices.
+
+**Models**, each at medium effort:
+
+| Model | AC@1 | Avg@5 | fine Avg@5 | fault acc | Tool calls | Seconds | $ per case |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Opus 5.5 | 0.99 | 0.99 | 0.86 | 0.88 | 4.4 | 18 | 0.121 |
+| Sonnet 5.5 | 0.94 | 0.97 | 0.85 | 0.70 | 3.0 | 7 | 0.038 |
+| Haiku 5.5 | 0.95 | 0.98 | 0.85 | 0.65 | 7.1 | 12 | 0.0045 |
+| `anomaly` baseline | 0.77 | 0.92 | 0.74 | – | – | 0.02 | – |
+
+- **Root cause.** The smaller models find almost as many. Sonnet misses 6 cases that Opus
+  gets right and gets 1 that Opus misses; Haiku misses 5 and gets 1. Neither difference is
+  significant (exact sign test, p = 0.13 and 0.22). At the metric level the three models
+  are level.
+- **Fault type.** Here the smaller models fall behind, almost all of it on RE3's
+  code-level faults. Opus names all 27 of them code, Sonnet 14 and Haiku 11. The others
+  get called disk, memory or socket faults.
+  - Sonnet makes fewer calls. It skipped the logs in 9 of the 27 RE3 cases, so it never
+    saw the new exceptions, and misnamed 8 of them. Of the 18 where it read the logs, it
+    misnamed 5.
+  - Haiku makes more calls than Opus and read the logs in 22 of the 27 cases, but it still
+    misnamed 11 of those.
+  - On RE1 the three models name the type equally well (0.71). On RE2 Opus is a little
+    better (0.92, against 0.86 and 0.87).
+- **Cost.** Sonnet costs a third as much as Opus and is 2.4 times as fast. Haiku costs
+  under 4% as much. Where the root-cause service is all that's needed, a smaller model
+  gives nearly the same accuracy for a fraction of the cost.
+
+**Ablations.** Opus 5.5 at medium effort, with tools taken away (`--without`). Each row
+compares all seven tools with the reduced set on the same cases. RE1 records neither logs
+nor traces, so the last row leaves it out.
+
+| Taken away | Cases | AC@1 | fine Avg@5 | fault acc | Cases lost / gained (root cause; fault type) |
+|---|---:|---:|---:|---:|---|
+| Runbooks (`search_runbooks`) | 192 | 0.99 → 0.99 | 0.86 → 0.77 | 0.88 → 0.75 | 1 / 1; 35 / 2 |
+| Topology (`get_service_topology`) | 192 | 0.99 → 0.98 | 0.86 → 0.87 | 0.88 → 0.88 | 1 / 0; 4 / 5 |
+| Logs and traces (`search_logs`, `query_traces`) | 117 | 1.00 → 0.98 | 0.96 → 0.96 | 0.96 → 0.86 | 2 / 0; 7 / 2 |
+
+- **The runbooks hold the fault-type knowledge.** Without them the agent finds the root
+  cause as before, but it names the fault type no better than the first version did: 130
+  cases right against 129, p = 1.
+  - The 35 cases it loses are the first version's kinds of mistake: packet loss called
+    delay (16), socket exhaustion called CPU (12), and memory or loss faults called
+    something else (7).
+  - So the change factors and the extra prompt step don't help on their own. The
+    fault-types runbook's rules are what turn them into a type (p ≈ 10⁻⁸).
+  - In 64 cases the agent still tried to read the runbook the prompt names, and the call
+    was refused.
+- **Topology makes no difference here.** With all seven tools the agent called
+  `get_service_topology` in only 2% of the cases. The overview already lists the
+  candidate services, and RCAEval's faults show plainly in the faulty service's own
+  metrics. Systems with longer call chains may need it more.
+- **Logs and traces help name code-level faults.** Without them the agent still finds the
+  root cause of 115 of the 117 cases from the metrics alone. But it calls 5 of the 27 RE3
+  code faults memory or socket faults. Those faults made the service's memory climb or
+  its open sockets pile up, which looks like a resource fault, and only the logs show the
+  new exceptions. On RE2 the fault type is unchanged (0.92).
+- **The model or the tools?** The root cause comes from the LLM's reading of the
+  monitoring data, mostly the anomaly detector's output. None of the tools taken away
+  here is needed for it. Every model and every ablation reaches AC@1 0.94 or more,
+  against 0.77 for the same anomaly scores ranked without an LLM. Naming the fault type
+  needs both the larger model and the runbook rules.
+  Opus's fault acc is 0.18–0.23 above the smaller models', mostly on code faults, and the
+  runbooks are worth 0.13.
+- **Caveats.** Each configuration ran once, on 192 cases (117 for logs and traces), so
+  only the large differences are clear: the runbooks' effect on the fault type
+  (p ≈ 10⁻⁸) and the smaller models' fault type (p < 0.001). The 5 code faults lost
+  without logs all went the same way (p = 0.06 within RE3). The other differences are
+  within noise.
+- **Cost of this study.** The five new runs took 885 cases. Claude Code's estimate at API
+  prices was $64 in all, $0.87 of it for Haiku. They took 5.5 hours, 3.5 of them spent
+  waiting for the 5-hour limit to reset.
 
 ## Troubleshooting
 
