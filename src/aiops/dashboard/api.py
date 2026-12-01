@@ -1,0 +1,258 @@
+"""The dashboard's HTTP API (FastAPI), over the database that ``aiops-dashboard ingest`` fills.
+
+Scores are computed by the evaluator's own functions, so they match
+``aiops-eval compare``. A case's page shows no answer until asked:
+``/api/cases/{id}`` and a run's steps carry no ground truth, and
+``/api/cases/{id}/truth`` reveals it. ``/api/live`` runs the agent on one case
+and streams its steps (see :mod:`aiops.dashboard.live`).
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Annotated, Any
+
+import pandas as pd
+import psycopg
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel
+
+from aiops.data.catalog import DataLayout
+from aiops.dashboard.db import connect
+from aiops.dashboard.live import EFFORTS, MODELS, Busy, LiveRunner
+from aiops.evaluation.compare import COST_COLUMNS, compare
+from aiops.evaluation.scoring import SPLITS
+
+Runs = Annotated[list[str], Query(alias="run", description="run names; repeat for several")]
+Split = Annotated[str, Query(pattern=f"^({'|'.join(SPLITS)})$")]
+PerGroup = Annotated[int | None, Query(ge=1, description="at most N cases per (root cause, fault)")]
+Datasets = Annotated[list[str] | None, Query(alias="dataset")]
+
+# what score_cases' rows hold, read back from the database
+SCORED = """
+SELECT p.case_id, c.dataset, c.split, c.root_cause_service, c.fault, c.fault_type,
+       p.fault AS predicted_fault, c.indicator, p.rank, p.rank_fine, p.chance_ac1, p.error,
+       p.seconds, p.tool_calls, p.refused_calls, p.cost_usd
+FROM predictions p JOIN cases c USING (case_id)
+WHERE p.run = %s AND p.case_id = ANY(%s)
+"""
+
+
+def _db(request: Request) -> Iterator[psycopg.Connection]:
+    """A connection for one request, to the app's database."""
+    with connect(request.app.state.database_url) as conn:
+        yield conn
+
+
+Db = Annotated[psycopg.Connection, Depends(_db)]
+
+
+class LiveRequest(BaseModel):
+    case_id: str
+    model: str = MODELS[0]
+    effort: str = "medium"
+
+
+def create_app(database_url: str | None = None, static_dir: Path | None = None,
+               layout: DataLayout | None = None, runs_dir: Path | None = None) -> FastAPI:
+    """The app. With a data layout it can also run the agent live (``/api/live``),
+    recording those runs under ``runs_dir`` (default: <data dir>/runs)."""
+    app = FastAPI(title="AIOps-platform dashboard", docs_url="/api/docs",
+                  openapi_url="/api/openapi.json")
+    app.state.database_url = database_url
+    live = (LiveRunner(layout, runs_dir or layout.root / "runs", database_url)
+            if layout is not None else None)
+
+    def runner() -> LiveRunner:
+        if live is None:
+            raise HTTPException(503, "live sessions are off: serve with a data directory")
+        return live
+
+    @app.get("/api/live")
+    def live_status() -> dict:
+        """Whether live sessions are on, the models offered, and the session running now."""
+        active = live.active() if live else None
+        return {"enabled": live is not None, "models": MODELS, "efforts": EFFORTS,
+                "active": active.describe() if active else None}
+
+    @app.post("/api/live")
+    def live_start(request: LiveRequest) -> dict:
+        """Start the agent on one case. It runs on the account's plan; one at a time."""
+        try:
+            return runner().start(request.case_id, request.model, request.effort).describe()
+        except Busy as busy:
+            raise HTTPException(409, str(busy)) from None
+        except KeyError as missing:
+            raise HTTPException(404, str(missing.args[0])) from None
+        except ValueError as bad:
+            raise HTTPException(422, str(bad)) from None
+        except FileNotFoundError as error:  # no claude CLI
+            raise HTTPException(503, str(error)) from None
+
+    @app.get("/api/live/{session_id}/events")
+    def live_events(session_id: str) -> StreamingResponse:
+        """The session's steps as server-sent events, from its start until it ends."""
+        session = runner().sessions.get(session_id)
+        if session is None:
+            raise HTTPException(404, f"no live session {session_id}")
+        return StreamingResponse(session.stream(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache",
+                                          "X-Accel-Buffering": "no"})
+
+    @app.get("/api/overview")
+    def overview(conn: Db) -> dict:
+        """Datasets with their case counts, and how many runs there are."""
+        datasets = conn.execute("""
+            SELECT dataset, min(system) AS system, count(*) AS cases,
+                   count(*) FILTER (WHERE split = 'dev') AS dev,
+                   count(*) FILTER (WHERE split = 'test') AS test,
+                   count(*) FILTER (WHERE split = 'test' AND group_index = 0) AS test_per_group
+            FROM cases GROUP BY dataset ORDER BY dataset""").fetchall()
+        runs = conn.execute("SELECT count(*) AS n FROM runs").fetchone()["n"]
+        return {"datasets": datasets, "cases": sum(d["cases"] for d in datasets), "runs": runs}
+
+    @app.get("/api/runs")
+    def runs(conn: Db) -> list[dict]:
+        """Every run, with its parameters and how many cases (and failed cases) it has."""
+        return conn.execute("""
+            SELECT r.name, r.method, r.params, r.updated,
+                   count(p.case_id) AS cases, count(p.error) AS errors,
+                   count(*) FILTER (WHERE c.split = 'test') AS test_cases,
+                   avg(p.cost_usd) AS cost_usd
+            FROM runs r LEFT JOIN predictions p ON p.run = r.name
+                        LEFT JOIN cases c ON c.case_id = p.case_id
+            GROUP BY r.name ORDER BY r.name""").fetchall()
+
+    @app.get("/api/compare")
+    def compare_runs(conn: Db, run: Runs, split: Split = "all", per_group: PerGroup = None,
+                     dataset: Datasets = None) -> dict:
+        """The runs' scores on the selected cases that every one of them has."""
+        names = list(dict.fromkeys(run))
+        _known_runs(conn, names)
+        selected = _select(conn, split, per_group, dataset)
+        have = [{r["case_id"] for r in conn.execute(
+            "SELECT case_id FROM predictions WHERE run = %s AND case_id = ANY(%s)",
+            (name, selected))} for name in names]
+        common = sorted(set(selected).intersection(*have))
+        result: dict[str, Any] = {"selected": len(selected), "cases": len(common)}
+        if common:
+            scored = {name: pd.DataFrame(conn.execute(SCORED, (name, common)).fetchall())
+                      for name in names}
+            for frame in scored.values():
+                frame[COST_COLUMNS + ["rank", "rank_fine"]] = frame[
+                    COST_COLUMNS + ["rank", "rank_fine"]].astype(float)
+            result.update(compare(scored))
+        return _clean(result)
+
+    @app.get("/api/cases")
+    def cases(conn: Db, run: Runs = [], split: Split = "all", per_group: PerGroup = None,
+              dataset: Datasets = None) -> list[dict]:
+        """The selected cases with their ground truth and each named run's result."""
+        selected = _select(conn, split, per_group, dataset)
+        rows = conn.execute("""
+            SELECT case_id, dataset, system, split, group_index, root_cause_service, fault,
+                   fault_type, fault_description, indicator
+            FROM cases WHERE case_id = ANY(%s) ORDER BY dataset, case_id""",
+                            (selected,)).fetchall()
+        results: dict[str, dict] = {row["case_id"]: {} for row in rows}
+        for result in conn.execute("""
+                SELECT p.run, p.case_id, p.rank, p.fault, p.fault = c.fault_type AS fault_right,
+                       p.error
+                FROM predictions p JOIN cases c USING (case_id)
+                WHERE p.run = ANY(%s) AND p.case_id = ANY(%s)""", (run, selected)):
+            results[result.pop("case_id")][result.pop("run")] = result
+        return _clean([{**row, "results": results[row["case_id"]]} for row in rows])
+
+    @app.get("/api/cases/{case_id}")
+    def case(conn: Db, case_id: str) -> dict:
+        """What an investigator sees of a case (no ground truth), and the runs that have it."""
+        row = conn.execute("""
+            SELECT case_id, dataset, system, split, sources, candidates, duration_s, alert_s
+            FROM cases WHERE case_id = %s""", (case_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, f"no case {case_id}")
+        row["runs"] = [r["run"] for r in conn.execute(
+            "SELECT run FROM predictions WHERE case_id = %s ORDER BY run", (case_id,))]
+        return row
+
+    @app.get("/api/cases/{case_id}/truth")
+    def truth(conn: Db, case_id: str) -> dict:
+        """The case's ground truth, and how each run scored on it."""
+        row = conn.execute("""
+            SELECT root_cause_service, fault, fault_type, fault_description, indicator
+            FROM cases WHERE case_id = %s""", (case_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, f"no case {case_id}")
+        row["results"] = {r.pop("run"): r for r in conn.execute("""
+            SELECT p.run, p.rank, p.rank_fine, p.fault, p.fault = c.fault_type AS fault_right
+            FROM predictions p JOIN cases c USING (case_id)
+            WHERE p.case_id = %s""", (case_id,))}
+        return _clean(row)
+
+    @app.get("/api/cases/{case_id}/runs/{run_name}")
+    def session(conn: Db, case_id: str, run_name: str) -> dict:
+        """One run's answer to a case and the steps that led to it (no ground truth)."""
+        row = conn.execute("""
+            SELECT p.run, r.params, p.services, p.indicators, p.fault, p.evidence, p.error,
+                   p.seconds, p.tool_calls, p.refused_calls, p.cost_usd,
+                   p.info -> 'root_causes' AS root_causes, p.info -> 'turns' AS turns
+            FROM predictions p JOIN runs r ON r.name = p.run
+            WHERE p.case_id = %s AND p.run = %s""", (case_id, run_name)).fetchone()
+        if row is None:
+            raise HTTPException(404, f"run {run_name} has no prediction for {case_id}")
+        row["steps"] = conn.execute("""
+            SELECT seq, kind, tool, input, output, is_error FROM steps
+            WHERE case_id = %s AND run = %s ORDER BY seq""", (case_id, run_name)).fetchall()
+        return _clean(row)
+
+    if static_dir is not None and (static_dir / "index.html").is_file():
+        root = static_dir.resolve()
+
+        @app.get("/{path:path}", include_in_schema=False)
+        def front_end(path: str) -> FileResponse:
+            """The built React app; any path that is not a file is one of its pages."""
+            if path.startswith("api/"):
+                raise HTTPException(404)
+            file = (root / path).resolve()
+            if path and file.is_file() and file.is_relative_to(root):
+                return FileResponse(file)
+            return FileResponse(root / "index.html")
+
+    return app
+
+
+def _select(conn: psycopg.Connection, split: str, per_group: int | None,
+            datasets: list[str] | None) -> list[str]:
+    """Case ids of the selection, as aiops-eval selects them (--split, --per-group, -d)."""
+    return [row["case_id"] for row in conn.execute("""
+        SELECT case_id FROM cases
+        WHERE (%(split)s = 'all' OR split = %(split)s)
+          AND (%(per_group)s::int IS NULL OR group_index < %(per_group)s::int)
+          AND (%(datasets)s::text[] IS NULL OR dataset = ANY(%(datasets)s::text[]))
+        ORDER BY case_id""", {"split": split, "per_group": per_group, "datasets": datasets})]
+
+
+def _known_runs(conn: psycopg.Connection, names: list[str]) -> None:
+    if not names:
+        raise HTTPException(422, "name at least one run")
+    known = {r["name"] for r in conn.execute("SELECT name FROM runs WHERE name = ANY(%s)",
+                                             (names,))}
+    missing = [n for n in names if n not in known]
+    if missing:
+        raise HTTPException(404, f"no run {', '.join(missing)}")
+
+
+def _clean(value: Any) -> Any:
+    """JSON-safe: NaN becomes null, numpy numbers plain ones."""
+    if isinstance(value, dict):
+        return {str(k): _clean(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_clean(v) for v in value]
+    if hasattr(value, "item") and not isinstance(value, (str, bytes)):
+        value = value.item()
+    if isinstance(value, float) and math.isnan(value):
+        return None
+    return value

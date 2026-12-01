@@ -1,0 +1,21 @@
+# PostgreSQL for the dashboard, if you'd rather not install it:
+#   docker compose up -d
+#   export AIOPS_DATABASE_URL=postgresql://aiops:aiops@localhost:5432/aiops
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: aiops
+      POSTGRES_USER: aiops
+      POSTGRES_PASSWORD: aiops
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - aiops-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "aiops", "-d", "aiops"]
+      interval: 5s
+      retries: 10
+
+volumes:
+  aiops-postgres:

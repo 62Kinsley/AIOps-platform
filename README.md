@@ -19,6 +19,10 @@ run on Claude Code's headless mode ([below](#rca-agent)).
 **Model comparison and ablations:** the same agent on smaller models and with tools taken
 away, to see where its accuracy comes from ([below](#model-comparison-and-ablations)).
 
+**Dashboard:** React, TypeScript, FastAPI and PostgreSQL. It shows every run's scores,
+replays the agents' investigations step by step, and runs the agent live on a case
+([below](#dashboard)).
+
 ## Quickstart
 
 ```bash
@@ -533,6 +537,74 @@ nor traces, so the last row leaves it out.
   prices was $64 in all, $0.87 of it for Haiku. They took 5.5 hours, 3.5 of them spent
   waiting for the 5-hour limit to reset.
 
+## Dashboard
+
+A web dashboard over the runs: React and TypeScript in `web/`, a FastAPI service in
+`src/aiops/dashboard/`, and PostgreSQL. It has four pages.
+
+- **Overview:** headline figures, then the model comparison, the ablations, or the agent's
+  versions side by side. It shows scores, cost per case, the scores per fault type and per
+  dataset, and the runs in the database. Every chart switches to its table.
+- **Cases:** every case with its ground truth and what up to three runs answered. Filter by
+  dataset, split, fault type, or where the runs disagree.
+- **Case replay:** the chosen runs' investigations of one case, side by side, step by
+  step. Each step shows the tool, its arguments and what it returned, and the replay ends
+  on each run's answer and evidence. The ground truth stays hidden until you reveal it.
+  `?step=all` opens a replay with every step shown.
+- **Live run:** runs the agent on a case now, as `aiops-eval run agent` does (the seven
+  tools, the same isolation and checks), and streams its steps as they happen. It uses the
+  plan's quota, so only one session runs at a time. Haiku costs about half a cent a case.
+  The session is recorded as a run, `runs/live-<model>-<effort>/`, and shows up in the
+  replay view.
+
+```bash
+uv sync --extra dashboard                    # FastAPI, uvicorn, psycopg
+brew install postgresql@17                   # or: docker compose up -d (see docker-compose.yml)
+initdb -D ~/aiops-data/postgres --auth=trust -E UTF-8 --locale=en_US.UTF-8
+LC_ALL=en_US.UTF-8 pg_ctl -D ~/aiops-data/postgres -l ~/aiops-data/postgres/server.log start
+createdb aiops
+uv run aiops-dashboard ingest                # every case and run (a few seconds)
+(cd web && npm install && npm run build)     # the front end, into web/dist
+uv run aiops-dashboard serve                 # http://127.0.0.1:8000, API docs at /api/docs
+```
+
+The Homebrew binaries are in `/opt/homebrew/opt/postgresql@17/bin`. The database is
+`$AIOPS_DATABASE_URL`, by default `postgresql://localhost/aiops`. For front-end work, run
+`npm run dev` in `web/` next to `aiops-dashboard serve`: Vite serves the pages on :5173
+and passes `/api` on to the service.
+
+**Data.** The database is an index of the run directories: `ingest` loads the cases (from
+the blind view and the labels) and every run, and loading a run again replaces it. Each
+prediction is scored by the evaluator's own `score_cases`, and the comparisons use the
+same code as `aiops-eval compare` (`aiops.evaluation.compare`), so the numbers match the
+command line. The steps of each agent session are read from its transcript. The database
+holds the ground truth, so treat it like `runs/` and `labels/`: agent sessions never see
+it. The case and replay endpoints carry no answer; `/api/cases/{id}/truth` reveals it.
+
+**API.** `/api/overview`, `/api/runs`, `/api/compare?run=...&split=test&per_group=1`,
+`/api/cases`, `/api/cases/{id}`, `/api/cases/{id}/truth`, `/api/cases/{id}/runs/{run}`, and
+`/api/live`, which starts a session (POST) and streams its events
+(`/api/live/{id}/events`, server-sent events).
+
+**Charts** follow one set of rules:
+- bars at most 24 px thick, with a rounded end at the value and a square one at the
+  baseline;
+- hairline grids, a legend for two or more series, and a tooltip on hover;
+- a colour-blind-safe palette, checked in light and dark mode;
+- ✓ and ✗ always come with a word, never colour alone.
+
+**Tests.** `tests/test_dashboard.py` covers:
+- reading steps from a transcript;
+- loading runs and loading them again;
+- the API's scores against the evaluator's;
+- the case endpoints holding back the answer;
+- a live session on the fake `claude` CLI, and one session at a time;
+- serving the built front end.
+
+It needs a PostgreSQL server where it can create a throwaway database
+(`$AIOPS_TEST_DATABASE_URL`, default `postgresql://localhost/postgres`), and skips
+otherwise. `npm run build` type-checks the front end.
+
 ## Troubleshooting
 
 **macOS with `~/Desktop` or `~/Documents` synced to iCloud Drive.** Two symptoms:
@@ -547,3 +619,17 @@ nor traces, so the last row leaves it out.
 
 Keep the data outside iCloud (`export AIOPS_DATA_DIR=~/aiops-data`), and preferably the
 project or at least its environment too (`export UV_PROJECT_ENVIRONMENT=~/.venvs/aiops-platform`).
+
+The front end's `web/node_modules` has the same problem: iCloud syncs, evicts and even
+deletes its files. Install the packages outside iCloud and link them in. Then run
+`npm run ...` in `web/` as usual, but not `npm install` there, because npm replaces the
+link with a folder. `vite.config.ts` lets the dev server read the linked packages.
+
+```bash
+mkdir -p ~/aiops-data/web-deps && cp web/package*.json ~/aiops-data/web-deps/
+(cd ~/aiops-data/web-deps && npm ci)
+ln -s ~/aiops-data/web-deps/node_modules web/node_modules
+```
+
+**PostgreSQL from Homebrew stops at start-up** with "postmaster became multithreaded
+during startup": start it with `LC_ALL=en_US.UTF-8`.
