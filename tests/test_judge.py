@@ -1,5 +1,6 @@
 """LLM-as-a-judge against a fake judge CLI: inputs, perturbations, isolation, results."""
 
+import hashlib
 import json
 import sys
 
@@ -8,7 +9,8 @@ import pytest
 
 from aiops.data.ground_truth import load_labels
 from aiops.evaluation import cli
-from aiops.evaluation.judge import (JUDGE_VERSION, cohen_kappa, load_judgments, render,
+from aiops.evaluation.judge import (JUDGE_VERSION, annotation_sample, cohen_kappa,
+                                    evidence_class, human_agreement, load_judgments, render,
                                     summarize_judgments, tamper_numbers)
 from aiops.evaluation.scoring import fault_type
 
@@ -120,9 +122,16 @@ def test_judging_a_run_from_the_command_line(incident_layout, judged_run, tmp_pa
     monkeypatch.setenv("AIOPS_CLAUDE_BIN", str(claude))
     monkeypatch.setenv("FAKE_JUDGE_LOG", str(log))
     base = ["--data-dir", str(incident_layout.root), "--runs-dir", str(run_dir.parent)]
+
+    def fingerprint():  # the predictions and transcripts the judge reads
+        files = [run_dir / "predictions.jsonl", *sorted((run_dir / "transcripts").iterdir())]
+        return {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in files}
+
+    before = fingerprint()
     assert cli.main(base + ["judge", "agent-x"]) == 0
     out = capsys.readouterr().out
     assert "judge-sonnet-5-5-medium on 4 answers of agent-x" in out
+    assert fingerprint() == before  # judging never changes what it judges
     calls = _log(log)
     assert len(calls) == 4
     argv = calls[0]["argv"]
@@ -159,6 +168,22 @@ def test_judging_a_run_from_the_command_line(incident_layout, judged_run, tmp_pa
     assert "4 cases judged by both; same verdict in 100%, Cohen's kappa 1.00" in \
         capsys.readouterr().out
 
+    # people check the judge: a sample to annotate, then the judge against the annotations
+    assert cli.main(base + ["judge", "agent-x", "--sample", "4"]) == 0
+    sample = json.loads((run_dir.parent / "annotations" / "sample.json").read_text())
+    assert sample["judge"] == "judge-sonnet-5-5-medium" and len(sample["cases"]) == 4
+    judged = load_judgments(run_dir, "judge-sonnet-5-5-medium").set_index("case_id")
+    notes = [{"run": "agent-x", "case_id": c["case_id"], "annotator": "alice",
+              "verdict": judged.loc[c["case_id"], "verdict"], "evidence": "insufficient",
+              "notes": ""} for c in sample["cases"]]
+    (run_dir.parent / "annotations" / "alice.jsonl").write_text(
+        "\n".join(json.dumps(n) for n in notes) + "\n")
+    capsys.readouterr()
+    assert cli.main(base + ["judge", "agent-x", "--human", "alice"]) == 0
+    out = capsys.readouterr().out
+    assert "against alice, 4 answers" in out and "verdict: same in 100%" in out
+    assert fingerprint() == before
+
 
 def test_a_judge_with_tools_or_at_a_limit(incident_layout, judged_run, tmp_path, monkeypatch,
                                           capsys):
@@ -183,6 +208,7 @@ def test_judgment_summaries_and_agreement():
         "answer_right": [True, True, False, True, None],
         "relies_on_prior": [False, False, False, True, None],
         "claims": [4, 2, 3, 1, 0], "unsupported": [0, 1, 3, 1, 0],
+        "contradicted": [0, 0, 2, 1, 0], "not_found": [0, 1, 1, 0, 0],
         "cost_usd": [0.02, 0.02, 0.02, 0.02, None]})
     summary = summarize_judgments(judgments, selected=6)  # one more case was never judged
     assert summary["judged"] == 4 and summary["not judged"] == 2
@@ -190,6 +216,10 @@ def test_judgment_summaries_and_agreement():
     assert summary["wrong_answer"] == pytest.approx(1 / 6)
     assert summary["claims supported"] == pytest.approx(1 - 5 / 10)
     assert summary["with unsupported"] == pytest.approx(3 / 6)
+    # a contradicted claim is a hallucination; claims that are only not found, insufficient
+    assert summary["hallucinated"] == pytest.approx(2 / 6)  # c and d
+    assert summary["insufficient"] == pytest.approx(1 / 6)  # b
+    assert summary["claims contradicted"] == pytest.approx(3 / 10)
     assert summary["relies on prior"] == pytest.approx(1 / 6)
     assert summary["verdict agrees"] == 1.0
     assert summary["$/judgment"] == pytest.approx(0.02)
@@ -203,3 +233,43 @@ def test_judgment_summaries_and_agreement():
     with pytest.raises(ValueError):
         cohen_kappa([], [])
     assert fault_type("mem") == "memory"  # the truth the judge gets is a fault type
+
+
+def test_a_stratified_sample_for_people_to_annotate():
+    def judged(verdicts):
+        return pd.DataFrame({"case_id": [f"c{i}" for i in range(len(verdicts))],
+                             "error": [None] * len(verdicts), "verdict": verdicts})
+    runs = {"run-a": judged(["right_for_right_reasons"] * 20 + ["right_for_weak_reasons"] * 8
+                            + ["wrong_answer"] * 2),
+            "run-b": judged(["right_for_weak_reasons"] * 30)}
+    sample = annotation_sample(runs, 10)
+    assert annotation_sample(runs, 10) == sample  # reproducible
+    by_run = pd.DataFrame(sample).groupby("run")["case_id"].count().to_dict()
+    assert by_run == {"run-a": 5, "run-b": 5}
+    picked = runs["run-a"].set_index("case_id").loc[
+        [s["case_id"] for s in sample if s["run"] == "run-a"], "verdict"]
+    assert set(picked) == {"right_for_right_reasons", "right_for_weak_reasons", "wrong_answer"}
+
+
+def test_the_judge_against_people():
+    assert [evidence_class(c, f) for c, f in [(1, 0), (0, 2), (0, 0), (2, 3)]] == [
+        "hallucinated", "insufficient", "supported", "hallucinated"]
+    judged = pd.DataFrame({"run": ["r"] * 5, "case_id": list("abcde"),
+                           "verdict": ["right_for_right_reasons", "right_for_right_reasons",
+                                       "right_for_weak_reasons", "wrong_answer",
+                                       "right_for_wrong_reasons"],
+                           "contradicted": [0, 1, 0, 0, 2], "not_found": [0, 0, 1, 0, 0]})
+    human = pd.DataFrame({"run": ["r"] * 5, "case_id": list("abcde"),
+                          "verdict": ["right_for_right_reasons", "right_for_weak_reasons",
+                                      "right_for_weak_reasons", "wrong_answer",
+                                      "right_for_wrong_reasons"],
+                          "evidence": ["supported", "hallucinated", "insufficient", "supported",
+                                       "insufficient"]})
+    result = human_agreement(judged, human)
+    assert result["answers"] == 5
+    assert result["verdict agreement"] == pytest.approx(4 / 5)
+    assert result["sound agreement"] == pytest.approx(4 / 5)
+    assert result["evidence agreement"] == pytest.approx(4 / 5)
+    # the judge called b and e hallucinated; people found only b hallucinated
+    assert result["hallucination recall"] == 1.0 and result["hallucination precision"] == 0.5
+    assert human_agreement(judged, human.assign(run="other"))["answers"] == 0

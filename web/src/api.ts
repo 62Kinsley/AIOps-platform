@@ -246,6 +246,21 @@ async function post<T>(path: string, body: unknown): Promise<T> {
   return response.json() as Promise<T>;
 }
 
+export interface AnnotationItem {
+  run: string;
+  case_id: string;
+  done: boolean;
+}
+
+export interface Annotation {
+  run: string;
+  case_id: string;
+  annotator: string;
+  verdict: string;
+  evidence: string;
+  notes: string;
+}
+
 export const api = {
   overview: () => get<Overview>("/overview"),
   runs: () => get<RunInfo[]>("/runs"),
@@ -258,6 +273,14 @@ export const api = {
   session: (caseId: string, run: string) =>
     get<Session>(`/cases/${encodeURIComponent(caseId)}/runs/${encodeURIComponent(run)}`),
   judgments: (runs: string[]) => get<JudgmentSummary[]>("/judgments", { run: runs }),
+  annotations: (annotator: string) =>
+    get<{ judge: string; cases: AnnotationItem[] }>("/annotations", { annotator }),
+  annotation: (run: string, caseId: string, annotator: string) =>
+    get<Annotation | null>(
+      `/annotations/${encodeURIComponent(run)}/${encodeURIComponent(caseId)}`,
+      { annotator },
+    ),
+  annotate: (note: Annotation) => post<Annotation>("/annotations", note),
   liveStatus: () => get<LiveStatus>("/live"),
   liveStart: (caseId: string, model: string, effort: string) =>
     post<LiveInfo>("/live", { case_id: caseId, model, effort }),

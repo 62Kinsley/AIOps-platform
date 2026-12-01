@@ -4,6 +4,7 @@ import { NavLink, Route, Routes } from "react-router-dom";
 import { CaseReplay } from "./pages/CaseReplay";
 import { Cases } from "./pages/Cases";
 import { Live } from "./pages/Live";
+import { Annotate } from "./pages/Annotate";
 import { Overview } from "./pages/Overview";
 
 type Theme = "system" | "light" | "dark";
@@ -41,6 +42,7 @@ export function App() {
           </NavLink>
           <NavLink to="/cases">Cases</NavLink>
           <NavLink to="/live">Live run</NavLink>
+          <NavLink to="/annotate">Annotate</NavLink>
         </nav>
         <label className="field">
           <span className="note">Theme</span>
@@ -57,6 +59,8 @@ export function App() {
           <Route path="/cases" element={<Cases />} />
           <Route path="/cases/:caseId" element={<CaseReplay />} />
           <Route path="/live" element={<Live />} />
+          <Route path="/annotate" element={<Annotate />} />
+          <Route path="/annotate/:run/:caseId" element={<Annotate />} />
           <Route path="*" element={<div className="card empty">No such page.</div>} />
         </Routes>
       </main>

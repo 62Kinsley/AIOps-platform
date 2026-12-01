@@ -693,8 +693,20 @@ tools, and it must run the requested model. The judge answers in a fixed JSON fo
 
 A judge runs through the evaluation runner like a method. So judging resumes, runs answers
 in parallel and stops cleanly on a usage limit. Judgments are kept in
-`runs/<run>/judgments/<judge>/`. The judge's prompt, its schema and its input format are
-hashed into its parameters. The judge reads the labels, so this is evaluator-side code.
+`runs/<run>/judgments/<judge>/`. The judge reads the labels, so this is evaluator-side code.
+
+- **The rubric is fixed and versioned.** It is `JUDGE_PROMPT` and `JUDGMENT_SCHEMA` in
+  `src/aiops/evaluation/judge.py`. Their hash, together with the input format's, is
+  `JUDGE_VERSION`: `1d5dd9ec` for every judgment below. It is part of a judge's
+  parameters, so a changed rubric starts new judgments instead of mixing with old ones.
+- **Insufficient evidence versus hallucination.** Each answer's evidence is classed from its
+  claims:
+  - hallucinated: at least one claim is contradicted by the tool outputs;
+  - insufficient: some claims are not found in the tool outputs, and none is contradicted;
+  - supported: every claim is found.
+- **The judge only reads.** Its session has no tool. Judgments are written next to the
+  predictions they judge, never into them, and a test checks that the predictions and
+  transcripts are byte for byte the same after judging.
 
 **Results.** Sonnet 5.5 judged the answers of all three models on the 192 test cases of the
 model comparison: RE1 and RE2 from v3, and RE3 from v4. Shares are of the 192 cases.
@@ -704,6 +716,19 @@ model comparison: RE1 and RE2 from v3, and RE3 from v4. Shares are of the 192 ca
 | Opus 5.5 | 61% | 34% | 3% | 2% | 93% | 14% |
 | Sonnet 5.5 | 28% | 59% | 8% | 4% | 88% | 11% |
 | Haiku 5.5 | 54% | 40% | 3% | 4% | 92% | 3% |
+
+The evidence, by class:
+
+| Agent | Hallucinated | Insufficient | All supported | Claims contradicted | Claims not found |
+|---|---:|---:|---:|---:|---:|
+| Opus 5.5 | 17% | 28% | 56% | 2.4% | 4.6% |
+| Sonnet 5.5 | 27% | 32% | 41% | 4.5% | 7.3% |
+| Haiku 5.5 | 31% | 15% | 54% | 4.5% | 3.1% |
+
+- **Haiku's answers hallucinate the most.** Its verdicts look almost as good as Opus's, yet
+  31% of its answers state something the data contradicts. Most of those are minor claims
+  under a sound conclusion. Sonnet's problem is the other kind: claims that the data never
+  shows.
 
 - **Sonnet's answers are right, but weakly argued.** Its root causes are nearly as often
   right as Haiku's (AC@1 0.95 and 0.96). But 59% of its answers are right and weakly
@@ -740,6 +765,18 @@ model comparison: RE1 and RE2 from v3, and RE3 from v4. Shares are of the 192 ca
   574 of 576 cases. The two others are the `-db` cases above.
 - **The leak case.** The answer that admitted "relying on my recollection that RE3 cases in
   this benchmark are code faults" was flagged as relying on prior, and judged weakly argued.
+- **People.** `aiops-eval judge RUN ... --sample 30` picks answers for people to grade, and
+  writes them to `runs/annotations/sample.json`.
+  - The pick is spread over the runs and over the judge's verdicts, and is reproducible.
+  - The sample in use has 39 answers: 13 from each model, and every verdict at least 6 times.
+  - The dashboard's Annotate page shows each answer with the data its tool calls returned.
+    It hides the judge's verdict and the model's name. The grades use the same rubric: a
+    verdict, and an evidence class.
+  - Grades go to `runs/annotations/<name>.jsonl`.
+  - `aiops-eval judge RUN ... --human <name>` then gives the judge's agreement with that
+    person: verdict, sound or not, evidence class (with Cohen's kappa), and how many of the
+    hallucinations the person found the judge caught.
+  - **Pending: the sample has not been graded yet.**
 - **Caveats.**
   - Each answer was judged once.
   - The judge sees the ground truth. That lets it check the mechanism, but may tilt it
@@ -753,7 +790,7 @@ model comparison: RE1 and RE2 from v3, and RE3 from v4. Shares are of the 192 ca
 ## Dashboard
 
 A web dashboard over the runs: React and TypeScript in `web/`, a FastAPI service in
-`src/aiops/dashboard/`, and PostgreSQL. It has four pages.
+`src/aiops/dashboard/`, and PostgreSQL. It has five pages.
 
 - **Overview:** headline figures, then one comparison side by side: the models, the
   ablations, RE3 before and after the case-id fix, or the agent's versions. It shows
@@ -768,6 +805,9 @@ A web dashboard over the runs: React and TypeScript in `web/`, a FastAPI service
   The reveal also shows what the LLM judge found of each answer: its verdict, its
   rationale, and each claim, found or not in the tool outputs. `?step=all` opens a replay
   with every step shown, and `?reveal=1` opens it with the answer revealed.
+- **Annotate:** people grade a sample of judged answers with the judge's rubric, to check
+  the judge (see [LLM-as-a-judge](#llm-as-a-judge)). The judge's verdict and the model stay
+  hidden. `?annotator=<name>` fills in the name.
 - **Live run:** runs the agent on a case now, as `aiops-eval run agent` does (the seven
   tools, the same isolation and checks), and streams its steps as they happen. It uses the
   plan's quota, so only one session runs at a time. Haiku costs about half a cent a case.
@@ -816,6 +856,8 @@ it. The case and replay endpoints carry no answer; `/api/cases/{id}/truth` revea
 - the API's scores against the evaluator's;
 - the case endpoints holding back the answer;
 - a live session on the fake `claude` CLI, and one session at a time;
+- judgments, shown only with the truth;
+- annotations: listing the sample, saving and replacing a grade, and refusing bad ones;
 - serving the built front end.
 
 It needs a PostgreSQL server where it can create a throwaway database
