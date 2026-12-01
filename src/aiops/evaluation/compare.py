@@ -14,9 +14,10 @@ import numpy as np
 import pandas as pd
 
 from aiops.data.catalog import DATASETS
-from aiops.evaluation.scoring import FAULT_ACC, FAULT_TYPES, macro_mean, summarize
+from aiops.evaluation.scoring import FAULT_ACC, FAULT_TYPES, JOINT_ACC, macro_mean, summarize
 
-SCORE_COLUMNS = ["AC@1", "Avg@5", "fine Avg@5", FAULT_ACC]  # means over datasets
+# means over datasets
+SCORE_COLUMNS = ["AC@1", "Avg@5", "MRR", "fine Avg@5", FAULT_ACC, JOINT_ACC]
 COST_COLUMNS = ["seconds", "tool_calls", "refused_calls", "cost_usd"]  # per case
 DATASET_METRICS = ("AC@1", "fine Avg@5", FAULT_ACC)
 FAULT_METRICS = ("AC@1", FAULT_ACC)

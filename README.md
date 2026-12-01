@@ -243,6 +243,21 @@ code-level faults have no indicator, so they are scored at the service level onl
 code for RE3's f1–f5). A failed case counts as wrong, and it is blank for methods that name
 no fault type. RE3 is code throughout, so its fault accuracy says little.
 
+The evaluation is deterministic: every score comes from comparing the prediction with the
+ground truth, and no LLM judges anything.
+- **MRR** (not in RCAEval) is the mean of 1 / the root cause's rank, 0 when it isn't
+  ranked.
+- **`joint acc`** is the share of cases where the root cause is ranked first and the fault
+  type is named right.
+- **Breakdowns.** Scores are per dataset, with their mean over datasets. `--by-fault`
+  shows them per dataset and fault. `--by system fault-type service` shows them per
+  system, fault type or root-cause service, with all datasets pooled.
+- **Per-case verdicts.** `case_scores.csv` holds each case's verdicts: `status` (ok,
+  failed, not run), `top1`, `top3`, `top5`, `rr`, `fault_right` and `joint_right`.
+- **No case is left out.** A case whose method raised counts as a miss, and so does a
+  selected case the run never got to (not run, say after a usage limit stopped it). The
+  report says how many of each there were.
+
 **Splits.** `--split dev` takes one case per (root-cause service, fault) group, the one
 with the smallest id, and `test` is the rest (543 of the 735 cases). Tune a method on dev
 and report test. The evaluator makes the split from the labels; a method only ever sees
@@ -324,8 +339,9 @@ What the numbers say:
   through another metric than its fault's indicator. Over all RE2-TT cases, the fine
   Avg@5 is 0.17 for memory faults and 0.29 for socket faults.
 
-**Tests.** `tests/test_evaluation.py` covers RCAEval's scoring rules, the split and the
-per-group selection, the runner's resume and error handling, label isolation of the
+**Tests.** `tests/test_evaluation.py` covers RCAEval's scoring rules, every metric against
+values worked out by hand on synthetic cases (AC@k, Avg@5, MRR, fine, fault and joint
+accuracy, the breakdowns, failed and not-run cases), the split and the per-group selection, the runner's resume and error handling, label isolation of the
 method side, and the command line (`run`, `score`, `compare`) on the synthetic mirror.
 `tests/test_batch.py` covers plans and their checks, reading reset times, waiting out a
 limit, retries, the wait budget, and a batch from the command line.
