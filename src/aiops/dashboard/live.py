@@ -17,11 +17,11 @@ from pathlib import Path
 from typing import Any
 
 from aiops.agent.claude_code import ClaudeCodeAgent, UsageLimit
+from aiops.agent.transcripts import StepReader
 from aiops.data.catalog import DataLayout
 from aiops.data.dataset import BlindCase, BlindDataset
 from aiops.dashboard.db import connect
 from aiops.dashboard.ingest import ingest_run
-from aiops.dashboard.transcripts import StepReader
 from aiops.evaluation.runner import PREDICTIONS_FILE, RUN_FILE, Prediction, case_record
 
 MODELS = ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]

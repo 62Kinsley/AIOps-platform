@@ -241,3 +241,35 @@ def test_the_built_front_end_is_served(database, tmp_path):
     assert client.get("/assets/app.js").text == "console.log(1)"
     assert client.get("/../../etc/passwd").text == "<div id=root></div>"
     assert client.get("/api/nope").status_code == 404
+
+
+def test_judgments_are_loaded_and_shown_with_the_truth(incident_layout, database, loaded,
+                                                       planted_case_id):
+    base, runs = loaded
+    judgment = {"claims": [{"claim": "cpu x3", "support": "supported", "note": "call 1"},
+                           {"claim": "x9", "support": "not_found", "note": ""}],
+                "root_cause_reasoning": "sound", "fault_type_reasoning": "weak",
+                "mechanism": "matches", "relies_on_prior": False,
+                "verdict": "right_for_right_reasons", "rationale": "cpu rose first",
+                "answer_right": True, "cost_usd": 0.02}
+    for judge in ("judge-sonnet-5-5-medium", "judge-sonnet-5-5-medium-swap-data"):
+        out = runs / "agent-opus-5-5-medium" / "judgments" / judge
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "run.json").write_text(json.dumps({"method": judge, "params": {}}))
+        (out / "predictions.jsonl").write_text(json.dumps({
+            "case_id": planted_case_id, "dataset": "RE2-OB", "services": [], "indicators": [],
+            "seconds": 1.0, "error": None, "info": judgment}) + "\n")
+    assert dashboard_cli.main(["--database-url", database] + base
+                              + ["ingest", "agent-opus-5-5-medium"]) == 0
+    client = TestClient(create_app(database))
+    truth = client.get(f"/api/cases/{planted_case_id}/truth").json()
+    shown = truth["judgments"]["agent-opus-5-5-medium"]
+    assert [j["judge"] for j in shown] == ["judge-sonnet-5-5-medium"]  # not the perturbed one
+    assert shown[0]["verdict"] == "right_for_right_reasons" and len(shown[0]["claims"]) == 2
+    # nothing of it before the answer is revealed
+    session = client.get(f"/api/cases/{planted_case_id}/runs/agent-opus-5-5-medium").json()
+    assert "judgments" not in session and "verdict" not in json.dumps(session)
+    summary = client.get("/api/judgments", params={"run": "agent-opus-5-5-medium"}).json()
+    assert summary == [{"run": "agent-opus-5-5-medium", "judged": 1, "right_sound": 1.0,
+                        "right_weak": 0.0, "right_wrong": 0.0, "wrong": 0.0, "prior": 0.0,
+                        "claims_supported": 0.5}]

@@ -190,7 +190,33 @@ def create_app(database_url: str | None = None, static_dir: Path | None = None,
             SELECT p.run, p.rank, p.rank_fine, p.fault, p.fault = c.fault_type AS fault_right
             FROM predictions p JOIN cases c USING (case_id)
             WHERE p.case_id = %s""", (case_id,))}
+        # what LLM judges found of each run's answer (perturbed judgings left out)
+        row["judgments"] = {}
+        for j in conn.execute("""
+                SELECT run, judge, verdict, root_cause_reasoning, fault_type_reasoning, mechanism,
+                       relies_on_prior, claims, rationale
+                FROM judgments WHERE case_id = %s AND error IS NULL
+                  AND judge NOT LIKE '%%swap-data' AND judge NOT LIKE '%%tamper-numbers'
+                ORDER BY judge""", (case_id,)):
+            row["judgments"].setdefault(j.pop("run"), []).append(j)
         return _clean(row)
+
+    @app.get("/api/judgments")
+    def judgments(conn: Db, run: Runs, judge: str = "judge-sonnet-5-5-medium") -> list[dict]:
+        """A judge's verdicts on each run's judged answers, as shares of them."""
+        rows = conn.execute("""
+            SELECT run, count(*) AS judged,
+                   avg((verdict = 'right_for_right_reasons')::int)::float AS right_sound,
+                   avg((verdict = 'right_for_weak_reasons')::int)::float AS right_weak,
+                   avg((verdict = 'right_for_wrong_reasons')::int)::float AS right_wrong,
+                   avg((verdict = 'wrong_answer')::int)::float AS wrong,
+                   avg(relies_on_prior::int)::float AS prior,
+                   sum((SELECT count(*) FROM jsonb_array_elements(claims) c
+                        WHERE c ->> 'support' = 'supported'))::float
+                     / nullif(sum(jsonb_array_length(claims)), 0) AS claims_supported
+            FROM judgments WHERE run = ANY(%s) AND judge = %s AND error IS NULL
+            GROUP BY run""", (run, judge)).fetchall()
+        return _clean(rows)
 
     @app.get("/api/cases/{case_id}/runs/{run_name}")
     def session(conn: Db, case_id: str, run_name: str) -> dict:

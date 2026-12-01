@@ -16,11 +16,11 @@ import pandas as pd
 import psycopg
 from psycopg.types.json import Jsonb
 
+from aiops.agent.transcripts import read_steps
 from aiops.data.catalog import DATASETS, DataLayout
 from aiops.data.dataset import MANIFEST_FILE, BlindDataset
 from aiops.data.ground_truth import load_labels
 from aiops.dashboard.db import create_schema
-from aiops.dashboard.transcripts import read_steps
 from aiops.evaluation.compare import case_costs
 from aiops.evaluation.runner import PREDICTIONS_FILE, RUN_FILE, load_predictions
 from aiops.evaluation.scoring import assign_splits, fault_type, score_cases
@@ -32,6 +32,9 @@ PREDICTION_COLUMNS = ["run", "case_id", "services", "indicators", "fault", "evid
                       "seconds", "tool_calls", "refused_calls", "cost_usd", "info", "rank",
                       "rank_fine", "chance_ac1"]
 STEP_COLUMNS = ["run", "case_id", "seq", "kind", "tool", "input", "output", "is_error"]
+JUDGMENT_COLUMNS = ["run", "case_id", "judge", "verdict", "answer_right", "root_cause_reasoning",
+                    "fault_type_reasoning", "mechanism", "relies_on_prior", "claims", "rationale",
+                    "error", "cost_usd"]
 
 
 def built_datasets(layout: DataLayout) -> list[str]:
@@ -99,8 +102,28 @@ def ingest_run(conn: psycopg.Connection, layout: DataLayout, run_dir: Path) -> d
                         f"VALUES ({', '.join(['%s'] * len(PREDICTION_COLUMNS))})", rows)
         cur.executemany(f"INSERT INTO steps ({', '.join(STEP_COLUMNS)}) "
                         f"VALUES ({', '.join(['%s'] * len(STEP_COLUMNS))})", steps)
+        judgments = _judgments(run_dir, {row[1] for row in rows})
+        cur.executemany(f"INSERT INTO judgments ({', '.join(JUDGMENT_COLUMNS)}) "
+                        f"VALUES ({', '.join(['%s'] * len(JUDGMENT_COLUMNS))})", judgments)
     conn.commit()
-    return {"run": name, "cases": len(rows), "steps": len(steps)}
+    return {"run": name, "cases": len(rows), "steps": len(steps), "judgments": len(judgments)}
+
+
+def _judgments(run_dir: Path, cases: set[str]) -> list[tuple]:
+    """Every judge's judgments of the run's cases (``runs/<run>/judgments/<judge>/``)."""
+    rows = []
+    for path in sorted((run_dir / "judgments").glob(f"*/{PREDICTIONS_FILE}")):
+        for record in load_predictions(path.parent).to_dict("records"):
+            if record["case_id"] not in cases:
+                continue
+            info = record["info"] if isinstance(record["info"], dict) else {}
+            rows.append((run_dir.name, record["case_id"], path.parent.name, info.get("verdict"),
+                         info.get("answer_right"), info.get("root_cause_reasoning"),
+                         info.get("fault_type_reasoning"), info.get("mechanism"),
+                         info.get("relies_on_prior"), Jsonb(info.get("claims") or []),
+                         info.get("rationale"), _value(record["error"]),
+                         _value(info.get("cost_usd"))))
+    return rows
 
 
 def run_dirs(runs_dir: Path, names: Iterable[str] | None = None) -> list[Path]:
@@ -120,7 +143,7 @@ def ingest(conn: psycopg.Connection, layout: DataLayout, runs_dir: Path,
            progress: Callable[[dict], None] | None = None) -> list[dict]:
     """Create the tables if needed, then load every case and the runs."""
     create_schema(conn)
-    loaded = [{"run": "(cases)", "cases": ingest_cases(conn, layout), "steps": 0}]
+    loaded = [{"run": "(cases)", "cases": ingest_cases(conn, layout), "steps": 0, "judgments": 0}]
     for run_dir in run_dirs(runs_dir, names):
         loaded.append(ingest_run(conn, layout, run_dir))
         if progress:
