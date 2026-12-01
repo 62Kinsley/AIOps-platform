@@ -18,7 +18,7 @@ from aiops.evaluation.runner import (PREDICTIONS_FILE, Prediction, StopRun, load
                                      run_method)
 from aiops.evaluation.scoring import (FAULT_ACC, accuracy, assign_splits, average_accuracy,
                                       fault_type, indicator_ranking, rank_of, score_cases,
-                                      service_ranking, summarize, to_service)
+                                      select_cases, service_ranking, summarize, to_service)
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 
@@ -89,6 +89,17 @@ def test_split_puts_one_case_per_root_cause_and_fault_in_dev():
     assert len(dev) == 4 and not dev.duplicated(["root_cause_service", "fault"]).any()
     for _, group in labels.groupby(["root_cause_service", "fault"]):
         assert split[min(group.index)] == "dev"  # stable: the smallest (salted) id
+
+
+def test_a_selection_can_take_n_cases_per_root_cause_and_fault(incident_layout):
+    # this mirror's RE2-OB: cartservice cpu twice, frontend delay, redis mem
+    dev = select_cases(incident_layout, "RE2-OB", "dev")
+    test = select_cases(incident_layout, "RE2-OB", "test")
+    assert len(dev) == 3 and len(test) == 1
+    assert select_cases(incident_layout, "RE2-OB", per_group=1) == dev  # the first of each group
+    assert select_cases(incident_layout, "RE2-OB", per_group=2) == sorted(dev + test)
+    assert select_cases(incident_layout, "RE2-OB", "test", per_group=1) == test
+    assert select_cases(incident_layout, "RE2-OB", per_group=1, limit=2) == dev[:2]
 
 
 # --------------------------------------------------------------------------- baseline
@@ -218,5 +229,30 @@ def test_run_and_score_from_the_command_line(incident_layout, planted_case_id, t
     assert cli.main(base + ["score", "anomaly", "--split", "dev"]) == 0
     assert "RE2-OB       3" in capsys.readouterr().out
     assert json.loads((run_dir / "scores.json").read_text()) == scores
+    assert cli.main(base + ["score", "anomaly", "--per-group", "1", "--limit", "2"]) == 0
+    assert "RE2-OB       2" in capsys.readouterr().out
     assert cli.main(base + ["score", "missing-run"]) == 1
     assert "no predictions" in capsys.readouterr().err
+
+
+def test_compare_scores_runs_on_the_cases_they_all_have(incident_layout, tmp_path, capsys):
+    base = ["--data-dir", str(incident_layout.root), "--runs-dir", str(tmp_path)]
+    assert cli.main(base + ["run", "anomaly", "-d", "RE2-OB", "RE3-SS"]) == 0
+    assert cli.main(base + ["run", "anomaly-common", "-d", "RE2-OB", "--limit", "2"]) == 0
+    capsys.readouterr()
+
+    assert cli.main(base + ["compare", "anomaly", "anomaly-common", "--per-dataset",
+                            "--by-fault"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("2 cases (all split), the 2 of 6 selected that every run has")
+    rows = {line.split()[0]: line.split()[1:] for line in out.splitlines()
+            if line.startswith("anomaly")}
+    assert set(rows) == {"anomaly", "anomaly-common"}
+    assert "AC@1 per dataset" in out and "RE2-OB" in out and "RE3-SS" not in out
+    assert "fault acc per fault type" in out  # blank for baselines, which name no fault types
+
+    # one run on its own: every selected case; 3 dev cases of RE2-OB, 2 of RE3-SS
+    assert cli.main(base + ["compare", "anomaly", "--split", "dev", "--per-group", "1"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("5 cases (dev split, at most 1 per root cause and fault)\n")
+    assert cli.main(base + ["compare", "anomaly", "missing-run"]) == 1
