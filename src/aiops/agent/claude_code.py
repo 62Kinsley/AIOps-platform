@@ -18,6 +18,11 @@ session does not have (say, the right tool under the wrong server's prefix) runs
 nothing: Claude Code answers it with "No such tool available" and the model goes
 on. Such calls are recorded in the prediction, not failed.
 
+Each server runs under ``budget.py``, which enforces ``max_tool_calls`` for the
+session: past it, calls are refused and the model is told to answer. ``code``
+selects an agent version (the prompt and tools of a git commit, see
+:mod:`aiops.agent.versions`); ``prompt_template`` replaces the system prompt.
+
 For ablations, ``without`` takes some of the seven away (``--disallowedTools``
 removes them from the session). The prompt stays as it is, so it may still name
 a tool that is gone; a call to one is refused the same way and recorded. The
@@ -40,7 +45,8 @@ from pathlib import Path
 from typing import Any
 
 import aiops
-from aiops.agent.prompt import ANSWER_SCHEMA, PROMPT_VERSION, system_prompt, task
+from aiops.agent.prompt import prompt_version
+from aiops.agent.versions import AgentCode, current
 from aiops.data.catalog import DataLayout
 from aiops.data.dataset import BlindCase
 from aiops.evaluation.runner import Prediction, StopRun
@@ -57,6 +63,7 @@ FULL_NAMES = {tool: f"mcp__{server}__{tool}" for server, tools in SERVERS.items(
 # Added by --json-schema: the model hands in its final answer with it. It reads nothing.
 ANSWER_TOOL = "StructuredOutput"
 BUNDLED_CLI = ".vscode/extensions/anthropic.claude-code-*/resources/native-binary/claude"
+BUDGET = str(Path(__file__).resolve().with_name("budget.py"))  # runs a server under the budget
 
 
 class AgentError(RuntimeError):
@@ -76,11 +83,12 @@ LIMIT_MESSAGE = re.compile(
 NO_SUCH_TOOL = "No such tool available"
 
 
-def tools_version() -> str:
+def tools_version(src: Path | None = None) -> str:
     """A hash of the code and data behind the seven tools (the Monitoring and Knowledge
     servers and their shared MCP support): like the prompt version, part of the agent's
-    parameters, so that a run made with other tool outputs or runbooks is not resumed."""
-    root = Path(aiops.__file__).resolve().parent
+    parameters, so that a run made with other tool outputs or runbooks is not resumed.
+    ``src``: the source tree of another agent version (default: the running code's)."""
+    root = (src / "aiops") if src is not None else Path(aiops.__file__).resolve().parent
     files = [root / "mcp_support.py"] + sorted(
         path for package in ("monitoring", "knowledge") for path in (root / package).rglob("*")
         if path.suffix in {".py", ".md", ".json"})
@@ -107,8 +115,17 @@ class ClaudeCodeAgent:
     def __init__(self, layout: DataLayout | None = None, *, model: str = DEFAULT_MODEL,
                  effort: str | None = "medium", max_tool_calls: int = 20,
                  timeout_s: float = 900.0, common_metrics_only: bool = False,
-                 without: Iterable[str] = (), claude_bin: str | None = None):
+                 without: Iterable[str] = (), prompt_template: str | None = None,
+                 code: AgentCode | None = None, claude_bin: str | None = None):
         self.layout = layout or DataLayout.default()
+        # the agent version (prompt and tools), and another system prompt if one is given
+        self.code = code or current()
+        module = self.code.prompt
+        self.system = (module.system_prompt(max_tool_calls) if prompt_template is None
+                       else prompt_template.replace("{max_tool_calls}", str(max_tool_calls)))
+        self.prompt_version = (module.PROMPT_VERSION if prompt_template is None
+                               else prompt_version(prompt_template, module.TASK,
+                                                   module.ANSWER_SCHEMA))
         self.model = model
         self.effort = effort
         self.max_tool_calls = max_tool_calls
@@ -129,7 +146,7 @@ class ClaudeCodeAgent:
                      + (f"-without-{'-'.join(self.without)}" if self.without else ""))
         self.params = {"backend": "claude-code", "model": model, "effort": effort,
                        "max_tool_calls": max_tool_calls, "common_metrics_only": common_metrics_only,
-                       "prompt": PROMPT_VERSION, "tools": tools_version()}
+                       "prompt": self.prompt_version, "tools": tools_version(self.code.src)}
         if self.without:  # absent otherwise, so that runs of all seven tools still resume
             self.params["without"] = self.without
 
@@ -140,7 +157,8 @@ class ClaudeCodeAgent:
             work = Path(tmp) / "work"  # the session's working directory: empty
             work.mkdir()
             config = Path(tmp) / "mcp.json"
-            config.write_text(json.dumps(self.mcp_config()))
+            # the tool-call budget that the session's servers share
+            config.write_text(json.dumps(self.mcp_config(counter=Path(tmp) / "tool-calls")))
             command = self.command(case, config)
             with open(Path(tmp) / "stderr.txt", "w+") as stderr:
                 proc = subprocess.Popen(command, cwd=work, env=_child_env(),
@@ -171,24 +189,30 @@ class ClaudeCodeAgent:
             raise subprocess.TimeoutExpired(command, self.timeout_s, output=stdout, stderr=errors)
         return self.parse(stdout, stderr=errors)
 
-    def mcp_config(self) -> dict:
-        src = str(Path(aiops.__file__).resolve().parents[1])
-        monitoring = ["-m", "aiops.monitoring.server", "--data-dir",
+    def mcp_config(self, counter: Path | None = None) -> dict:
+        """The two servers, from the agent version's code. With ``counter``, each runs
+        under the shared tool-call budget (``budget.py``), which refuses calls past
+        ``max_tool_calls``."""
+        monitoring = ["aiops.monitoring.server", "--data-dir",
                       str(Path(self.layout.root).resolve())]
         if self.common_metrics_only:
             monitoring.append("--common-metrics")
-        env = {"PYTHONPATH": src}
-        return {"mcpServers": {
-            "aiops-monitoring": {"command": sys.executable, "args": monitoring, "env": env},
-            "aiops-knowledge": {"command": sys.executable, "args": ["-m", "aiops.knowledge.server"],
-                                "env": env},
-        }}
+        env = {"PYTHONPATH": str(self.code.src)}
+
+        def server(args: list[str]) -> dict:
+            if counter is None:
+                return {"command": sys.executable, "args": ["-m", *args], "env": env}
+            budget = [BUDGET, "--max-calls", str(self.max_tool_calls), "--counter", str(counter)]
+            return {"command": sys.executable, "args": [*budget, *args], "env": env}
+
+        return {"mcpServers": {"aiops-monitoring": server(monitoring),
+                               "aiops-knowledge": server(["aiops.knowledge.server"])}}
 
     def command(self, case: BlindCase, config: Path) -> list[str]:
-        cmd = [self.claude_bin, "-p", task(case),
+        cmd = [self.claude_bin, "-p", self.code.prompt.task(case),
                "--model", self.model,
-               "--system-prompt", system_prompt(self.max_tool_calls),
-               "--json-schema", json.dumps(ANSWER_SCHEMA),
+               "--system-prompt", self.system,
+               "--json-schema", json.dumps(self.code.prompt.ANSWER_SCHEMA),
                "--tools", "", "--restricted",
                "--strict-mcp-config", "--mcp-config", str(config),
                "--allowedTools", *(f"mcp__{server}" for server in SERVERS),

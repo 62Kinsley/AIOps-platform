@@ -10,6 +10,7 @@ import anyio
 import pytest
 from mcp import Client, StdioServerParameters
 
+from aiops.agent.claude_code import BUDGET
 from aiops.data.dataset import public_case_id
 from aiops.knowledge.server import create_server as knowledge_server
 from aiops.monitoring import MonitoringService
@@ -114,3 +115,18 @@ def test_servers_over_stdio(incident_layout, planted_case_id):
                          [("get_service_topology", {"system": "OB"})])
     assert names == KNOWLEDGE_TOOLS
     assert json.loads(_text(results[0]))["entry_points"] == ["frontend"]
+
+
+def test_a_tool_call_budget_that_both_servers_share(tmp_path, incident_layout, planted_case_id):
+    counter = tmp_path / "tool-calls"
+    budget = [BUDGET, "--max-calls", "3", "--counter", str(counter)]
+    names, results = run(_over_stdio, budget + ["aiops.knowledge.server"],
+                         [("search_runbooks", {"query": "cpu"})] * 2)
+    assert names == KNOWLEDGE_TOOLS and not any(r.is_error for r in results)
+    overview = ("get_incident_overview", {"case_id": planted_case_id})
+    names, results = run(_over_stdio, budget + ["aiops.monitoring.server", "--data-dir",
+                                                str(incident_layout.root)], [overview] * 2)
+    assert names == MONITORING_TOOLS
+    assert not results[0].is_error  # the third call of the session
+    assert results[1].is_error and "budget of 3 calls is used up" in _text(results[1])
+    assert counter.read_text() == "3"

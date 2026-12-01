@@ -1,0 +1,22 @@
+# The current version (v4) on the whole test split, 543 cases, and the baselines.
+# The README's test results take RE3 from v4 and RE1/RE2 from v3; this plan gives v4 on all.
+#
+#   uv run aiops-eval batch benchmarks/test-split.toml --dry-run
+
+[batch]
+retries = 1
+max_wait_hours = 24
+
+[defaults]
+split = "test"
+
+[[run]]
+method = "anomaly"
+
+[[run]]
+method = "anomaly-common"
+
+[[run]]
+method = "agent"
+name = "agent-opus-5-5-medium-v4"
+jobs = 2

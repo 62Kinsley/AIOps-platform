@@ -6,9 +6,10 @@ import sys
 
 import pytest
 
-from aiops.agent.claude_code import (DEFAULT_MODEL, SERVERS, TOOLS, AgentError, ClaudeCodeAgent,
-                                     UsageLimit, tools_version)
-from aiops.agent.prompt import FAULTS, PROMPT_VERSION, system_prompt
+from aiops.agent.claude_code import (BUDGET, DEFAULT_MODEL, SERVERS, TOOLS, AgentError,
+                                     ClaudeCodeAgent, UsageLimit, tools_version)
+from aiops.agent.prompt import FAULTS, PROMPT_VERSION, prompt_version, system_prompt
+from aiops.agent.versions import REPO, checkout
 from aiops.data import BlindDataset
 from aiops.evaluation import cli
 from aiops.evaluation.runner import load_predictions
@@ -252,3 +253,73 @@ def test_the_agent_runs_through_the_evaluator(incident_layout, fake_claude, tmp_
                        / "run.json").read_text())
     assert meta["params"]["without"] == ["query_traces", "search_logs"]
     assert cli.main(base + ["run", "anomaly", "--without", "search_logs"]) == 1
+
+
+def test_the_servers_run_under_the_shared_budget(incident_layout, fake_claude, tmp_path):
+    agent = ClaudeCodeAgent(incident_layout, claude_bin=str(fake_claude[0]), max_tool_calls=7)
+    servers = agent.mcp_config(counter=tmp_path / "calls")["mcpServers"]
+    for name, module in (("aiops-monitoring", "aiops.monitoring.server"),
+                         ("aiops-knowledge", "aiops.knowledge.server")):
+        args = servers[name]["args"]
+        assert args[:5] == [BUDGET, "--max-calls", "7", "--counter", str(tmp_path / "calls")]
+        assert args[5] == module and servers[name]["command"] == sys.executable
+    assert "Use at most 7 tool calls" in agent.system  # the prompt states the budget too
+
+
+def test_another_prompt(incident_layout, case, fake_claude):
+    path, log = fake_claude
+    template = "Investigate the incident. Use at most {max_tool_calls} tool calls."
+    agent = ClaudeCodeAgent(incident_layout, claude_bin=str(path), prompt_template=template,
+                            max_tool_calls=5)
+    agent.rank(case)
+    argv = json.loads(log.read_text())["argv"]
+    assert argv[argv.index("--system-prompt") + 1] == "Investigate the incident. Use at most 5 tool calls."
+    assert agent.params["prompt"] == prompt_version(template) != PROMPT_VERSION
+
+
+@pytest.mark.skipif(not (REPO / ".git").exists(), reason="not a git checkout")
+def test_an_older_agent_version(incident_layout, fake_claude, tmp_path):
+    try:
+        code = checkout("985ffd5", tmp_path / "versions")  # v3: the dataset-naming case ids
+    except ValueError as error:
+        pytest.skip(str(error))  # a shallow clone
+    agent = ClaudeCodeAgent(incident_layout, claude_bin=str(fake_claude[0]), code=code)
+    assert agent.params["prompt"] == "46ff6d35" and agent.params["tools"] == "42e13b2e"
+    assert agent.params["tools"] != tools_version()
+    assert agent.mcp_config()["mcpServers"]["aiops-knowledge"]["env"]["PYTHONPATH"] == str(code.src)
+    assert checkout("985ffd5", tmp_path / "versions").src == code.src  # exported once
+    with pytest.raises(ValueError, match="no commit"):
+        checkout("no-such-ref", tmp_path / "versions")
+
+
+def test_one_case_retries_and_timeouts_from_the_command_line(incident_layout, fake_claude,
+                                                             planted_case_id, tmp_path,
+                                                             monkeypatch, capsys):
+    from aiops.data.dataset import public_case_id
+    from aiops.evaluation.scoring import assign_splits
+    from aiops.data.ground_truth import load_labels
+
+    monkeypatch.setenv("AIOPS_CLAUDE_BIN", str(fake_claude[0]))
+    base = ["--data-dir", str(incident_layout.root), "--runs-dir", str(tmp_path)]
+    public = public_case_id(planted_case_id)
+    assert cli.main(base + ["run", "agent", "--case", public, "--name", "one"]) == 0
+    assert list(load_predictions(tmp_path / "one")["case_id"]) == [planted_case_id]
+
+    split = assign_splits(load_labels(incident_layout.labels, "RE2-OB"))[planted_case_id]
+    other = "test" if split == "dev" else "dev"
+    assert cli.main(base + ["run", "agent", "--case", public, "--split", other]) == 1
+    assert f"is in the {split} split, not {other}" in capsys.readouterr().err
+    assert cli.main(base + ["run", "agent", "--case", public, "-d", "RE2-OB"]) == 1
+    assert cli.main(base + ["run", "anomaly", "--prompt", "x.txt"]) == 1
+    assert "applies to the agent only" in capsys.readouterr().err
+
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "error")  # every session fails: tried 1 + 2 times
+    assert cli.main(base + ["run", "agent", "--case", public, "--name", "flaky",
+                            "--retries", "2"]) == 0
+    lines = (tmp_path / "flaky" / "predictions.jsonl").read_text().splitlines()
+    assert len(lines) == 3 and all(json.loads(l)["error"] for l in lines)
+
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "hang")
+    assert cli.main(base + ["run", "agent", "--case", public, "--name", "slow",
+                            "--timeout", "1"]) == 0
+    assert "TimeoutExpired" in load_predictions(tmp_path / "slow")["error"][0]
