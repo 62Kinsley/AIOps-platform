@@ -6,6 +6,11 @@ Nothing here can reach the labels: :class:`MonitoringService` opens cases throug
 enumerate cases could read other cases' inject times, which give the labels away
 through the injection order), and rejects ids that aren't in the manifest.
 
+The tools take a case's public id (``TT-270e8011``) or its full one
+(``RE3-TT-270e8011``) and answer with the public one, which does not name the
+dataset (see :func:`aiops.data.dataset.public_case_id`). Nothing they return
+names it either.
+
 Times in every request and result are seconds relative to the alert, the case's
 RCAEval inject time: negative before it. The part of a window before the alert
 is the baseline that the part after it is compared with. Results are bounded
@@ -25,8 +30,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from aiops.data.catalog import DataLayout, normalize_dataset
-from aiops.data.dataset import BlindCase, BlindDataset
+from aiops.data.catalog import DATASETS, DataLayout, normalize_dataset
+from aiops.data.dataset import BlindCase, BlindDataset, public_case_id
 from aiops.data.readers import SERVICE_ALIASES, split_metric_name
 from aiops.mcp_support import InvalidRequest, close_matches
 from aiops.monitoring import anomaly
@@ -38,6 +43,7 @@ MAX_SERIES_WITH_VALUES = 12  # ... of which this many come with their values
 MAX_LOG_SERVICES = 15
 MAX_APPEARED = 15  # detect_anomalies: series without a baseline listed per call
 EXAMPLE_CHARS = 300
+SYSTEMS = sorted({d.split("-")[1] for d in DATASETS})  # OB, SS, TT
 
 METRIC_KINDS = {
     "cpu": "container CPU usage",
@@ -62,7 +68,7 @@ class CaseView:
 
     def __init__(self, case: BlindCase, columns: frozenset[str] | None):
         self.case = case
-        self.case_id = case.case_id
+        self.case_id = public_case_id(case.case_id)  # what the tools answer with
         self.alert = case.inject_time
         start, end = case.time_range
         self.window = (float(start - self.alert), float(end - self.alert))
@@ -147,18 +153,36 @@ class MonitoringService:
     # ------------------------------------------------------------------ case access
 
     def view(self, case_id: str) -> CaseView:
-        case_id = normalize_case_id(case_id)
         with self._lock:
-            view = self._views.get(case_id)
+            full_id = self._resolve(case_id)
+            view = self._views.get(full_id)
             if view is None:
-                dataset, ids, columns = self._dataset(case_id.rsplit("-", 1)[0])
-                if case_id not in ids:
-                    raise InvalidRequest(f"there is no case {case_id!r} in {dataset.dataset}")
-                view = self._views[case_id] = CaseView(dataset[case_id], columns)
+                dataset, _, columns = self._dataset(full_id.rsplit("-", 1)[0])
+                view = self._views[full_id] = CaseView(dataset[full_id], columns)
                 while len(self._views) > self.cache_size:
                     self._views.popitem(last=False)
-            self._views.move_to_end(case_id)
+            self._views.move_to_end(full_id)
             return view
+
+    def _resolve(self, case_id: str) -> str:
+        """The full id of a public or full case id, looked up in the system's datasets."""
+        dataset, system, digest = parse_case_id(case_id)
+        names = [dataset] if dataset else [d for d in DATASETS if d.endswith(f"-{system}")]
+        found = []
+        for name in names:
+            try:
+                _, ids, _ = self._dataset(name)
+            except InvalidRequest:
+                if dataset:  # asked for that dataset by name
+                    raise
+                continue  # a dataset this server doesn't have
+            if f"{name}-{digest}" in ids:
+                found.append(f"{name}-{digest}")
+        if not found:
+            raise InvalidRequest(f"there is no case {case_id!r}")
+        if len(found) > 1:
+            raise InvalidRequest(f"{case_id!r} matches more than one case; give its full id")
+        return found[0]
 
     def _dataset(self, name: str) -> tuple[BlindDataset, frozenset[str], frozenset[str] | None]:
         if name not in self._datasets:
@@ -289,7 +313,7 @@ class MonitoringService:
         view = self.view(case_id)
         if view.logs is None:
             return {"case_id": view.case_id, "logs_available": False,
-                    "note": "this case records no logs (RE1 cases have metrics only)"}
+                    "note": "this case records no logs"}
         lo, hi = self._window(view, start, end)
         name = self._service(service, sorted(view.logs["service"].cat.categories), "logs")
         logs = view.log_index
@@ -320,7 +344,7 @@ class MonitoringService:
         spans = view.spans
         if spans is None:
             return {"case_id": view.case_id, "traces_available": False,
-                    "note": "this case records no traces (Sock Shop and RE1 cases have none)"}
+                    "note": "this case records no traces"}
         if trace_id:
             return {"case_id": view.case_id, **tracetools.trace_tree(spans, trace_id.strip())}
         lo, hi = self._window(view, start, end)
@@ -396,17 +420,20 @@ class MonitoringService:
         return columns
 
 
-def normalize_case_id(case_id: str) -> str:
-    """``re2-ob-0078B4EE`` -> ``RE2-OB-0078b4ee``; InvalidRequest for anything else."""
-    text = str(case_id).strip()
-    head, sep, tail = text.rpartition("-")
-    try:
-        dataset = normalize_dataset(head) if sep else None
-    except ValueError:
-        dataset = None
-    if dataset is None or not re.fullmatch(r"[0-9a-fA-F]{8}", tail):
-        raise InvalidRequest(f"{case_id!r} is not a case id; case ids look like RE2-OB-0123abcd")
-    return f"{dataset}-{tail.lower()}"
+def parse_case_id(case_id: str) -> tuple[str | None, str, str]:
+    """``tt-270E8011`` -> ``(None, "TT", "270e8011")``, ``re3-tt-270e8011`` ->
+    ``("RE3-TT", "TT", "270e8011")``; InvalidRequest for anything else."""
+    head, sep, tail = str(case_id).strip().rpartition("-")
+    if sep and re.fullmatch(r"[0-9a-fA-F]{8}", tail):
+        if head.upper() in SYSTEMS:
+            return None, head.upper(), tail.lower()
+        try:
+            dataset = normalize_dataset(head)
+        except ValueError:
+            dataset = None
+        if dataset:
+            return dataset, dataset.split("-")[1], tail.lower()
+    raise InvalidRequest(f"{case_id!r} is not a case id; case ids look like OB-0123abcd")
 
 
 def _contains(values: pd.Series, text: str) -> pd.Series:

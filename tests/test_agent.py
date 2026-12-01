@@ -119,7 +119,8 @@ def test_one_case_runs_in_an_isolated_session(incident_layout, case, fake_claude
 
     started = json.loads(log.read_text())
     argv = started["argv"]
-    assert argv[argv.index("-p") + 1] == f"Find the root cause of incident {case.case_id} in Online Boutique. The alert fired at t = 0 s."
+    assert argv[argv.index("-p") + 1] == f"Find the root cause of incident {case.public_id} in Online Boutique. The alert fired at t = 0 s."
+    assert case.dataset not in argv[argv.index("-p") + 1]  # the public id names no dataset
     assert argv[argv.index("--tools") + 1] == ""
     assert {"--restricted", "--strict-mcp-config", "--no-session-persistence"} <= set(argv)
     assert argv[argv.index("--permission-mode") + 1] == "dontAsk"

@@ -192,12 +192,12 @@
     {
       "service": "queue-master",
       "pattern": "Exception trying to launch/remove worker container ... /var/run/docker.sock",
-      "note": "logged every few seconds before the alert in every RE2-SS and RE3-SS case, with I/O exception and retry lines; the Docker socket is not mounted. Not a symptom by itself."
+      "note": "logged every few seconds before the alert in every Sock Shop case that records logs, with I/O exception and retry lines; the Docker socket is not mounted. Not a symptom by itself."
     },
     {
       "service": "carts",
       "pattern": "Dropped spans due to UnknownHostException(zipkin)",
-      "note": "logged before the alert in every RE2-SS case: carts tries to report traces to a zipkin host that does not exist. Not a symptom by itself."
+      "note": "logged before the alert in many Sock Shop cases: carts tries to report traces to a zipkin host that does not exist. Not a symptom by itself."
     }
   ],
   "notes": [

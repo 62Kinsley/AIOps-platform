@@ -10,6 +10,7 @@ import anyio
 import pytest
 from mcp import Client, StdioServerParameters
 
+from aiops.data.dataset import public_case_id
 from aiops.knowledge.server import create_server as knowledge_server
 from aiops.monitoring import MonitoringService
 from aiops.monitoring.server import create_server as monitoring_server
@@ -65,7 +66,7 @@ def test_monitoring_calls(monitoring, planted_case_id):
     assert "root_cause_candidates" in instructions
     for (name, _), result in zip(calls, results):
         assert not result.is_error, f"{name}: {_text(result)}"
-        assert json.loads(_text(result))["case_id"] == planted_case_id
+        assert json.loads(_text(result))["case_id"] == public_case_id(planted_case_id)
     anomalies = json.loads(_text(results[1]))["anomalies"]
     assert anomalies[0]["service"] == "cartservice"
 

@@ -31,6 +31,7 @@ export function runLabel(name: string, params?: Record<string, unknown>): string
   const taken = [...without].sort((a, b) => order.indexOf(a) - order.indexOf(b));
   if (taken.length) label += ` without ${taken.map((t) => TOOLS[t] ?? t).join(" and ")}`;
   if (name.endsWith("-v2")) label += " (draft rules)";
+  else if (/-v4(-|$)/.test(name)) label += " (public ids)";
   else if (!/-v\d+(-|$)/.test(name)) label += " (first version)";
   return label;
 }
@@ -88,6 +89,14 @@ export const PRESETS: Preset[] = [
     note: "Opus 5.5 with and without logs and traces, on RE2 and RE3 (RE1 has metrics only).",
     runs: [OPUS, `${OPUS}-without-query_traces-search_logs`],
     selection: SUBSET,
+  },
+  {
+    id: "case-ids",
+    title: "Case ids",
+    note: "RE3 with the old case ids, which named the dataset (only RE3 has code faults), and with public ids (v4).",
+    runs: [OPUS, OPUS.replace("v3", "v4"), `${OPUS}-without-query_traces-search_logs`,
+      `${OPUS.replace("v3", "v4")}-without-query_traces-search_logs`],
+    selection: { split: "test", perGroup: 1, datasets: ["RE3-OB", "RE3-SS", "RE3-TT"] },
   },
   {
     id: "versions",

@@ -337,7 +337,7 @@ select,
 /* horizontal bars: label | track | value */
 .hbars {
   display: grid;
-  grid-template-columns: minmax(120px, max-content) 1fr 52px;
+  grid-template-columns: minmax(96px, 38%) 1fr 52px;
   align-items: center;
   column-gap: 10px;
   row-gap: 8px;
@@ -345,10 +345,9 @@ select,
 
 .hbars-label {
   font-size: 13px;
+  line-height: 1.3;
   color: var(--text-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
 
 .hbars-track {

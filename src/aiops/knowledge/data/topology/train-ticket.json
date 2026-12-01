@@ -6,7 +6,7 @@
     "RE2-TT",
     "RE3-TT"
   ],
-  "source": "FudanSELab's Train Ticket. Service-to-service calls are those observed in the pre-alert traces of every RE2-TT and RE3-TT case; database links come from the services' MongoDB client spans and the naming convention ts-X-service -> ts-X-mongo; gateway links are the services whose spans start traces.",
+  "source": "FudanSELab's Train Ticket. Service-to-service calls are those observed in the pre-alert traces of every Train Ticket case that records traces; database links come from the services' MongoDB client spans and the naming convention ts-X-service -> ts-X-mongo; gateway links are the services whose spans start traces.",
   "services": {
     "ts-ui-dashboard": {
       "kind": "gateway",
@@ -927,7 +927,7 @@
     {
       "service": "ts-inside-payment-service",
       "pattern": "[Inside Payment Service][Pay] Error. Order status Not allowed to Pay.",
-      "note": "logged before the alert in 88 of 89 RE2-TT cases with logs (the workload pays for orders that are not payable). Not a symptom by itself."
+      "note": "logged before the alert in most Train Ticket cases with logs (the workload pays for orders that are not payable). Not a symptom by itself."
     }
   ],
   "notes": [
