@@ -124,6 +124,45 @@ def select_cases(layout: DataLayout, dataset: str, split: str = "all",
     return ids[:limit] if limit else ids
 
 
+def resolve_cases(layout: DataLayout, case_ids: Iterable[str],
+                  split: str = "all") -> dict[str, list[str]]:
+    """Named cases, per dataset: full ids (``RE2-OB-0078b4ee``) or public ones
+    (``OB-0078b4ee``). A case outside ``split`` is an error, so that naming a case can't
+    slip a test case into tuning on dev."""
+    from aiops.data.catalog import DATASETS, normalize_dataset
+
+    chosen: dict[str, list[str]] = {}
+    labels_of: dict[str, pd.DataFrame] = {}
+    for case_id in case_ids:
+        head, _, digest = str(case_id).strip().rpartition("-")
+        digest = digest.lower()
+        if head.upper() in {d.split("-")[1] for d in DATASETS}:
+            names = [d for d in DATASETS if d.endswith(f"-{head.upper()}")]
+        else:
+            try:
+                names = [normalize_dataset(head)]
+            except ValueError:
+                raise ValueError(f"{case_id!r} is not a case id") from None
+        found = []
+        for name in names:
+            if name not in labels_of:
+                try:
+                    labels_of[name] = load_labels(layout.labels, name)
+                except FileNotFoundError:
+                    continue  # a dataset that isn't built
+            if f"{name}-{digest}" in labels_of[name].index:
+                found.append(name)
+        if len(found) != 1:
+            raise ValueError(f"no case {case_id!r}" if not found else f"{case_id!r} is ambiguous")
+        name, full = found[0], f"{found[0]}-{digest}"
+        if split != "all":
+            actual = assign_splits(labels_of[name])[full]
+            if actual != split:
+                raise ValueError(f"{case_id} is in the {actual} split, not {split}")
+        chosen.setdefault(name, []).append(full)
+    return chosen
+
+
 # --------------------------------------------------------------------------- scoring
 
 def score_cases(predictions: pd.DataFrame, layout: DataLayout) -> pd.DataFrame:

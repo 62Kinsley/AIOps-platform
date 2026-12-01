@@ -4,6 +4,7 @@
     aiops-eval run anomaly -d RE2-OB --split dev --limit 5
     aiops-eval score anomaly --split test --by-fault    # re-score a finished run
     aiops-eval compare anomaly anomaly-common --split test --per-group 1
+    aiops-eval batch benchmarks/model-comparison.toml --dry-run   # a plan of runs
 
 A run lives in <data dir>/runs/<name>/ (name: --name, default the method):
 run.json and predictions.jsonl, which are label-free, and after scoring
@@ -13,10 +14,12 @@ scores.json and case_scores.csv, which hold the ground truth.
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import sys
 import time
 from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -26,17 +29,18 @@ from aiops.data.catalog import DATASETS, DataLayout, normalize_dataset
 from aiops.data.dataset import MANIFEST_FILE
 from aiops.evaluation.baselines import AnomalyRanking
 from aiops.evaluation.compare import SCORE_COLUMNS, case_costs, compare
-from aiops.evaluation.runner import (PREDICTIONS_FILE, Method, StopRun, load_predictions,
-                                     run_method)
-from aiops.evaluation.scoring import (FAULT_ACC, SCORES_FILE, SPLITS, macro_mean, score_cases,
-                                      select_cases, summarize, write_scores)
+from aiops.evaluation.runner import (PREDICTIONS_FILE, RUN_FILE, Method, StopRun,
+                                     load_predictions, run_method)
+from aiops.evaluation.scoring import (FAULT_ACC, SCORES_FILE, SPLITS, macro_mean,
+                                      resolve_cases, score_cases, select_cases, summarize,
+                                      write_scores)
 
 METHODS: dict[str, Callable[[DataLayout, argparse.Namespace], Method]] = {
     "anomaly": lambda layout, args: AnomalyRanking(layout),
     "anomaly-common": lambda layout, args: AnomalyRanking(layout, common_metrics_only=True),
-    "agent": lambda layout, args: ClaudeCodeAgent(layout, model=args.model, effort=args.effort,
-                                                  without=args.without or ()),
+    "agent": lambda layout, args: _agent(layout, args),
 }
+AGENT_ONLY = ("without", "prompt", "agent_version", "timeout", "max_tool_calls")
 EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 STOPPED = 3  # exit status of a run that stopped early (e.g. on a usage limit)
 SUMMARY_COLUMNS = ["cases", "AC@1", "AC@3", "AC@5", "Avg@5", "fine Avg@5", FAULT_ACC,
@@ -68,10 +72,27 @@ def main(argv: list[str] | None = None) -> int:
                      help="agent: effort level (default: %(default)s)")
     run.add_argument("--without", nargs="+", metavar="TOOL", choices=list(FULL_NAMES),
                      help="agent: tools to take away, for an ablation (default: none)")
+    run.add_argument("--prompt", type=Path, metavar="FILE",
+                     help="agent: another system prompt ({max_tool_calls} is filled in)")
+    run.add_argument("--agent-version", metavar="COMMIT",
+                     help="agent: the prompt and tools of this git commit (default: this code's)")
+    run.add_argument("--max-tool-calls", type=int, metavar="N",
+                     help="agent: tool calls per case, enforced (default: 20)")
+    run.add_argument("--timeout", type=float, metavar="SECONDS",
+                     help="agent: time limit per case (default: 900)")
+    run.add_argument("--retries", type=int, default=0, metavar="N",
+                     help="run failed cases again, up to N more times (default: 0)")
 
     score = sub.add_parser("score", help="score an existing run")
     score.add_argument("run", help="run name, e.g. anomaly")
     _selection_args(score)
+
+    batch = sub.add_parser("batch", help="run a plan of several runs, waiting out usage limits")
+    batch.add_argument("plan", type=Path, help="a TOML (or JSON) plan, see aiops.evaluation.batch")
+    batch.add_argument("--dry-run", action="store_true",
+                       help="show what would run, and an estimate of its cost, and stop")
+    batch.add_argument("--ingest", action="store_true",
+                       help="load each finished run into the dashboard database")
 
     compare = sub.add_parser("compare", help="score runs side by side on the cases they all have")
     compare.add_argument("runs", nargs="+", metavar="RUN", help="run names, e.g. anomaly")
@@ -83,7 +104,7 @@ def main(argv: list[str] | None = None) -> int:
     layout = DataLayout(args.data_dir) if args.data_dir else DataLayout.default()
     runs_dir = args.runs_dir or layout.root / "runs"
     try:
-        return {"run": _run, "score": _score, "compare": _compare}[args.command](
+        return {"run": _run, "score": _score, "compare": _compare, "batch": _batch}[args.command](
             args, layout, runs_dir)
     except (FileNotFoundError, KeyError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
@@ -99,17 +120,45 @@ def _selection_args(parser: argparse.ArgumentParser) -> None:
                         help="at most N cases per (root-cause service, fault), in id order")
     parser.add_argument("--limit", type=int, metavar="N",
                         help="at most N cases per dataset, in id order")
+    parser.add_argument("--case", nargs="+", metavar="ID",
+                        help="just these cases (full ids, or public ones such as OB-0078b4ee)")
     parser.add_argument("--by-fault", action="store_true", help="also show scores per fault type")
 
 
 def _selected(args, layout: DataLayout, datasets: list[str]) -> dict[str, list[str]]:
     """The case ids that the selection options pick, per dataset."""
+    if getattr(args, "case", None):
+        if args.dataset or args.per_group or args.limit:
+            raise ValueError("--case names the cases: leave out -d, --per-group and --limit")
+        return resolve_cases(layout, args.case, args.split)
     return {d: select_cases(layout, d, args.split, args.limit, args.per_group) for d in datasets}
 
 
+def _agent(layout: DataLayout, args) -> ClaudeCodeAgent:
+    code = None
+    if getattr(args, "agent_version", None):
+        from aiops.agent.versions import checkout
+
+        code = checkout(args.agent_version, layout.root / "agent-versions")
+    prompt = getattr(args, "prompt", None)
+    return ClaudeCodeAgent(
+        layout, model=args.model, effort=args.effort, without=args.without or (),
+        prompt_template=Path(prompt).read_text() if prompt else None, code=code,
+        max_tool_calls=getattr(args, "max_tool_calls", None) or 20,
+        timeout_s=getattr(args, "timeout", None) or 900.0)
+
+
 def _run(args, layout: DataLayout, runs_dir: Path) -> int:
-    if args.without and args.method != "agent":
-        raise ValueError("--without applies to the agent only")
+    return run_selection(args, layout, runs_dir)[0]
+
+
+def run_selection(args, layout: DataLayout, runs_dir: Path) -> tuple[int, str | None]:
+    """``aiops-eval run``: returns the exit status, and why the run stopped early (the
+    usage-limit message, say) or None when it ran to the end."""
+    if args.method != "agent":
+        given = [f"--{k.replace('_', '-')}" for k in AGENT_ONLY if getattr(args, k, None)]
+        if given:
+            raise ValueError(f"{', '.join(given)} applies to the agent only")
     cases = _selected(args, layout, _datasets(args.dataset, layout))
     total = sum(len(ids) for ids in cases.values())
     method = METHODS[args.method](layout, args)
@@ -129,9 +178,17 @@ def _run(args, layout: DataLayout, runs_dir: Path) -> int:
 
     started = time.perf_counter()
     stopped = None
+    wanted = {case_id for ids in cases.values() for case_id in ids}
     try:
         predictions = run_method(method, cases, layout, run_dir, fresh=args.fresh, jobs=args.jobs,
                                  progress=progress)
+        for attempt in range(getattr(args, "retries", 0) or 0):
+            failed = predictions[predictions["case_id"].isin(wanted) & predictions["error"].notna()]
+            if failed.empty:
+                break
+            print(f"retry {attempt + 1}: running the {len(failed)} failed cases again", flush=True)
+            predictions = run_method(method, cases, layout, run_dir, jobs=args.jobs,
+                                     progress=progress)
     except StopRun as stop:
         stopped = stop
         has_any = (run_dir / PREDICTIONS_FILE).is_file()
@@ -141,9 +198,105 @@ def _run(args, layout: DataLayout, runs_dir: Path) -> int:
     if stopped is not None:
         print(f"run stopped: {stopped}\nFinished cases are kept; run the same command again "
               "later to continue.", file=sys.stderr)
-    wanted = {case_id for ids in cases.values() for case_id in ids}
     status = _report(predictions[predictions["case_id"].isin(wanted)], layout, run_dir, args)
-    return STOPPED if stopped is not None else status
+    return (STOPPED, str(stopped)) if stopped is not None else (status, None)
+
+
+def _batch(args, layout: DataLayout, runs_dir: Path) -> int:
+    from aiops.evaluation.batch import load_plan, run_args, run_batch, write_summary
+
+    plan = load_plan(args.plan)
+    plan.ingest = plan.ingest or args.ingest
+    specs = [run_args(run) for run in plan.runs]
+    names = [_run_name(spec, layout) for spec in specs]
+    if args.dry_run:
+        return _batch_preview(specs, names, layout, runs_dir)
+    started = datetime.now(timezone.utc)
+    status, outcomes = run_batch(
+        plan, lambda spec: run_selection(spec, layout, runs_dir),
+        failed=lambda spec: _batch_row(spec, layout, runs_dir)["errors"],
+        after_run=_ingester(layout, runs_dir) if plan.ingest else None)
+    rows = [_batch_row(spec, layout, runs_dir) for spec in specs]
+    print()
+    print(_table(pd.DataFrame(rows), ["run"], BATCH_COLUMNS))
+    summary = write_summary(runs_dir, plan, outcomes, rows, started, status)
+    print(f"batch summary -> {summary}")
+    return status
+
+
+BATCH_COLUMNS = ["selected", "done", "errors", "AC@1", FAULT_ACC, "$/case"]
+
+
+def _run_name(spec, layout: DataLayout) -> str:
+    return spec.name or METHODS[spec.method](layout, spec).name
+
+
+def _batch_row(spec, layout: DataLayout, runs_dir: Path) -> dict:
+    """One run of a batch: its selected cases, how many it has predicted, how many failed,
+    and its scores on them (means over datasets)."""
+    name = _run_name(spec, layout)
+    wanted = {c for ids in _selected(spec, layout, _datasets(spec.dataset, layout)).values()
+              for c in ids}
+    row = {"run": name, "selected": len(wanted), "done": 0, "errors": 0, "AC@1": math.nan,
+           FAULT_ACC: math.nan, "$/case": math.nan}
+    if not (runs_dir / name / PREDICTIONS_FILE).is_file():
+        return row
+    predictions = load_predictions(runs_dir / name)
+    predictions = predictions[predictions["case_id"].isin(wanted)]
+    if predictions.empty:
+        return row
+    mean = macro_mean(summarize(score_cases(predictions, layout)))
+    costs = case_costs(predictions)
+    row.update(done=int(predictions["error"].isna().sum()),
+               errors=int(predictions["error"].notna().sum()), **{"AC@1": mean["AC@1"]},
+               **{FAULT_ACC: mean[FAULT_ACC], "$/case": float(costs["cost_usd"].mean())})
+    return row
+
+
+def _batch_preview(specs, names: list[str], layout: DataLayout, runs_dir: Path) -> int:
+    """What a batch would run: per run, the cases still to do and what they may cost at
+    the API prices of earlier runs of the same model and effort."""
+    rows, total = [], 0.0
+    for spec, name in zip(specs, names):
+        row = _batch_row(spec, layout, runs_dir)
+        todo = row["selected"] - row["done"]
+        per_case = _cost_per_case(spec, runs_dir) if spec.method == "agent" else 0.0
+        estimate = todo * per_case if per_case == per_case else math.nan
+        total += 0.0 if estimate != estimate else estimate
+        rows.append({"run": name, "method": spec.method,
+                     "model": spec.model.removeprefix("claude-") if spec.method == "agent" else "",
+                     "selected": row["selected"], "done": row["done"], "to run": todo,
+                     "$ estimate": estimate})
+    print(_table(pd.DataFrame(rows), ["run", "method", "model"],
+                 ["selected", "done", "to run", "$ estimate"]))
+    print(f"about ${total:.2f} at API prices (Claude Code's estimates of earlier runs of the same "
+          "model and effort); nothing was run")
+    return 0
+
+
+def _cost_per_case(spec, runs_dir: Path) -> float:
+    """The mean cost per case of earlier runs of the same model and effort, NaN if none."""
+    costs = []
+    for meta_path in runs_dir.glob(f"*/{RUN_FILE}"):
+        params = json.loads(meta_path.read_text()).get("params", {})
+        if params.get("model") == spec.model and params.get("effort") == spec.effort:
+            predictions = load_predictions(meta_path.parent)
+            costs += [c for c in case_costs(predictions)["cost_usd"] if c == c]
+    return sum(costs) / len(costs) if costs else math.nan
+
+
+def _ingester(layout: DataLayout, runs_dir: Path):
+    """After each run: load it into the dashboard database (a warning if that fails)."""
+    def ingest(spec) -> None:
+        try:
+            from aiops.dashboard.db import connect
+            from aiops.dashboard.ingest import ingest_run
+
+            with connect() as conn:
+                ingest_run(conn, layout, runs_dir / _run_name(spec, layout))
+        except Exception as error:  # the run is kept; `aiops-dashboard ingest` loads it later
+            print(f"warning: not loaded into the dashboard database: {error}", file=sys.stderr)
+    return ingest
 
 
 def _score(args, layout: DataLayout, runs_dir: Path) -> int:

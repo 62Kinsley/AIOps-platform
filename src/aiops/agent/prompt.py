@@ -72,12 +72,21 @@ ANSWER_SCHEMA = {
 
 TASK = "Find the root cause of incident {case_id} in {system}. The alert fired at t = 0 s."
 
-PROMPT_VERSION = hashlib.sha256(
-    (SYSTEM_PROMPT + TASK + json.dumps(ANSWER_SCHEMA, sort_keys=True)).encode()).hexdigest()[:8]
+
+def prompt_version(template: str = SYSTEM_PROMPT, task_template: str = TASK,
+                   schema: dict = ANSWER_SCHEMA) -> str:
+    """A hash of everything the model is told: system prompt, task and answer schema."""
+    return hashlib.sha256(
+        (template + task_template + json.dumps(schema, sort_keys=True)).encode()).hexdigest()[:8]
 
 
-def system_prompt(max_tool_calls: int) -> str:
-    return SYSTEM_PROMPT.format(max_tool_calls=max_tool_calls)
+PROMPT_VERSION = prompt_version()
+
+
+def system_prompt(max_tool_calls: int, template: str = SYSTEM_PROMPT) -> str:
+    """The system prompt, from the built-in template or another one (``--prompt FILE``);
+    ``{max_tool_calls}`` in it is replaced by the budget."""
+    return template.replace("{max_tool_calls}", str(max_tool_calls))
 
 
 def task(case: BlindCase) -> str:

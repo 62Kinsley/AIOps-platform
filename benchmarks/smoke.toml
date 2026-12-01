@@ -1,0 +1,17 @@
+# A quick check that everything works: the baseline on the dev split, and the agent on Haiku
+# (about half a cent a case) on one dev case of each dataset.
+#
+#   uv run aiops-eval batch benchmarks/smoke.toml
+
+[defaults]
+split = "dev"
+
+[[run]]
+method = "anomaly"
+
+[[run]]
+method = "agent"
+name = "smoke-haiku-5-5-medium"
+model = "claude-haiku-5-5"
+limit = 1
+jobs = 3

@@ -1,0 +1,42 @@
+# The model comparison and the ablations of the README, on the current version (v4, whose
+# case ids don't name the dataset). Test subset: one case per root cause and fault, 192 cases.
+#
+#   uv run aiops-eval batch benchmarks/model-comparison.toml --dry-run
+#   uv run aiops-eval batch benchmarks/model-comparison.toml
+#   uv run aiops-eval compare agent-opus-5-5-medium-v4 agent-sonnet-5-5-medium-v4 \
+#       agent-haiku-5-5-medium-v4 anomaly --split test --per-group 1
+
+[batch]
+retries = 1          # one more pass over runs with failed cases
+max_wait_hours = 24  # usage limits: wait for resets for at most a day in all
+
+[defaults]
+method = "agent"
+split = "test"
+per_group = 1
+jobs = 2
+
+[[run]]
+name = "agent-opus-5-5-medium-v4"
+
+[[run]]
+name = "agent-sonnet-5-5-medium-v4"
+model = "claude-sonnet-5-5"
+
+[[run]]
+name = "agent-haiku-5-5-medium-v4"
+model = "claude-haiku-5-5"
+
+[[run]]
+name = "agent-opus-5-5-medium-v4-without-search_runbooks"
+without = ["search_runbooks"]
+
+[[run]]
+name = "agent-opus-5-5-medium-v4-without-get_service_topology"
+without = ["get_service_topology"]
+
+[[run]]
+# RE1 records metrics only, so taking logs and traces away changes nothing there
+name = "agent-opus-5-5-medium-v4-without-query_traces-search_logs"
+without = ["search_logs", "query_traces"]
+datasets = ["RE2-OB", "RE2-SS", "RE2-TT", "RE3-OB", "RE3-SS", "RE3-TT"]

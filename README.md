@@ -249,16 +249,42 @@ and report test. The evaluator makes the split from the labels; a method only ev
 the case in front of it. `--per-group N` keeps the first N cases of each group, so
 `--split test --per-group 1` is a smaller test set built the way dev is: 192 cases, each
 root cause and fault once. `--limit N` keeps the first N cases of each dataset.
+`--case ID ...` runs just the named cases, by full or public id. A case outside the
+`--split` given is an error, so naming a case can't bring a test case into work on dev.
 
 **Runs.** A run lives in `$AIOPS_DATA_DIR/runs/<name>/`. `predictions.jsonl` gets one line
 per case as it finishes, so an interrupted run resumes. A case whose method raised counts
-as a miss and runs again next time. Scoring adds `scores.json` (summaries for all cases, dev
+as a miss and runs again next time, or at once with `--retries N`. Scoring adds `scores.json` (summaries for all cases, dev
 and test) and `case_scores.csv`, which contain the ground truth, so keep agents away from
 `runs/` as from `labels/`. A method has
 a `name`, `params` and `rank(case) -> Prediction`. The runner and the baselines never
 import the labels module, and a test checks that. `compare` scores several runs side by
 side on the selected cases they all have, with each run's tool calls, time and cost per
 case. `--per-dataset` and `--by-fault` break its scores down.
+
+**Batches.** `aiops-eval batch PLAN.toml` runs a plan of several runs, unattended. Each
+`[[run]]` takes what `aiops-eval run` takes, and `[defaults]` applies to all of them. Besides the selection,
+a run can set `cases`, `prompt` (a file, relative to the plan), `agent_version`,
+`max_tool_calls`, `timeout` and `retries`. The runs go in order:
+- When the account hits a usage limit, the batch reads the reset time from Claude Code's
+  message ("resets 9:20pm (America/Los_Angeles)"), sleeps until then and carries on where
+  it stopped. It gives up after `max_wait_hours` of waiting.
+- Runs that still have failed cases get `retries` more passes.
+- At the end it prints each run's cases, failures and scores, and writes a summary to
+  `runs/batches/`.
+
+Unknown keys in a plan are errors, so a typo can't run the wrong configuration.
+`--dry-run` lists what would run and estimates its cost from earlier runs of the same
+model and effort, and `--ingest` loads each finished run into the dashboard database.
+`benchmarks/` holds the plans of this README's studies:
+- `model-comparison.toml`: the models and the ablations;
+- `test-split.toml`: the whole test split;
+- `smoke.toml`: a check that costs about five cents.
+
+```bash
+uv run aiops-eval batch benchmarks/model-comparison.toml --dry-run
+uv run aiops-eval batch benchmarks/model-comparison.toml --ingest
+```
 
 **Baselines** (test split, 543 cases). `anomaly` ranks services by their most anomalous
 metric series, using the robust z-score behind `detect_anomalies`. `anomaly-common` does
@@ -301,6 +327,8 @@ What the numbers say:
 **Tests.** `tests/test_evaluation.py` covers RCAEval's scoring rules, the split and the
 per-group selection, the runner's resume and error handling, label isolation of the
 method side, and the command line (`run`, `score`, `compare`) on the synthetic mirror.
+`tests/test_batch.py` covers plans and their checks, reading reset times, waiting out a
+limit, retries, the wait budget, and a batch from the command line.
 
 ## RCA agent
 
@@ -312,6 +340,8 @@ Code login (a claude.ai subscription or an API key).
 uv run aiops-eval run agent --split dev --limit 2 --jobs 2   # 2 dev cases per dataset
 uv run aiops-eval run agent --model claude-sonnet-5-5 --effort low --split dev
 uv run aiops-eval run agent --without search_runbooks --split test --per-group 1  # ablation
+uv run aiops-eval run agent --case OB-0078b4ee --model claude-haiku-5-5   # one case
+uv run aiops-eval run agent --agent-version 985ffd5 --split dev --limit 1   # an older version
 ```
 
 Each case gets a fresh `claude -p` process in an empty temporary directory:
@@ -340,6 +370,30 @@ tools that are left. The prompt stays as it is, so it may name a tool that is go
 call to one is refused like a misnamed one and recorded. The run's name and parameters
 record what was taken away (`agent-opus-5-5-medium-without-search_runbooks`). Without
 `--without`, the command and the parameters are those of the seven-tool agent.
+
+**Prompts and agent versions.**
+- `--prompt FILE` replaces the system prompt; `{max_tool_calls}` in it is filled in. The
+  run's `prompt` parameter is then that text's hash.
+- `--agent-version COMMIT` runs the prompt and the tools of a commit of this repository,
+  exported once into `$AIOPS_DATA_DIR/agent-versions/`. The runner, the checks and the
+  scoring stay the current ones, so an older version gets the newer options (`--case`,
+  `--per-group`, batches) and its own prompt and tools hashes. It can therefore resume the
+  runs made back then: `--agent-version 985ffd5 --name agent-opus-5-5-medium-v3` continues
+  v3's run. The versions in this README:
+  - v1, `8e02e1e`: prompt `ee9d75e9`, run before the tools hash existed;
+  - v3, `985ffd5`: prompt `46ff6d35`, tools `42e13b2e`;
+  - v4, `f6685e2`: prompt `46ff6d35`, tools `a42d2e29`.
+
+**Limits.**
+- `--max-tool-calls N` (default 20) is stated in the prompt and also enforced. Each
+  server of the session runs under `src/aiops/agent/budget.py`, which counts calls in a
+  file the two servers share. Past the budget, a call is refused with a tool error telling
+  the model to answer.
+- The wrapper leaves the tools' code alone, so the tools hash doesn't change. Before it
+  existed, no case of any run had used more than 16 calls (2,701 agent cases), so earlier
+  results are unaffected.
+- `--timeout SECONDS` (default 900) stops a session that runs too long. The case is
+  recorded as failed, with its transcript so far.
 
 **Naming the fault type.** A resource fault uses up one resource, and others move with
 it: every stressor runs on the CPU, writing to disk fills the page cache (which counts as
