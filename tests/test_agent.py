@@ -1,6 +1,7 @@
 """The Claude Code agent against a fake ``claude`` CLI: the command, isolation checks, parsing."""
 
 import json
+import subprocess
 import sys
 
 import pytest
@@ -36,6 +37,10 @@ def emit(message):
     print(json.dumps(message))
 emit({"type": "system", "subtype": "init", "tools": tools, "model": model,
       "claude_code_version": "9.9.9"})
+sys.stdout.flush()
+if mode == "hang":  # a session that never ends
+    import time
+    time.sleep(60)
 if mode == "limit":  # what Claude Code 2.1.332 printed when the 5-hour limit was hit
     emit({"type": "result", "subtype": "success", "is_error": True,
           "result": "You've hit your 5-hour limit · resets 4:30pm (America/Los_Angeles)"})
@@ -134,6 +139,22 @@ def test_one_case_runs_in_an_isolated_session(incident_layout, case, fake_claude
     assert "--common-metrics" in ClaudeCodeAgent(
         incident_layout, claude_bin=str(path), common_metrics_only=True
     ).mcp_config()["mcpServers"]["aiops-monitoring"]["args"]
+
+
+def test_each_line_is_handed_on_as_it_arrives(incident_layout, case, fake_claude):
+    lines = []
+    prediction = ClaudeCodeAgent(incident_layout, claude_bin=str(fake_claude[0])).rank(
+        case, on_line=lines.append)
+    assert json.loads(lines[0])["subtype"] == "init"
+    assert json.loads(lines[-1])["type"] == "result"
+    assert prediction.services[0] == "cartservice"
+
+
+def test_a_session_that_hangs_times_out(incident_layout, case, fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "hang")
+    agent = ClaudeCodeAgent(incident_layout, claude_bin=str(fake_claude[0]), timeout_s=1.0)
+    with pytest.raises(subprocess.TimeoutExpired):
+        agent.rank(case)
 
 
 def test_an_answer_given_as_text_is_parsed(incident_layout, case, fake_claude, monkeypatch):

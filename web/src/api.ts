@@ -1,0 +1,239 @@
+// The dashboard API (src/aiops/dashboard/api.py): types and fetch helpers.
+
+export type Split = "all" | "dev" | "test";
+export const METRICS = ["AC@1", "Avg@5", "fine Avg@5", "fault acc"] as const;
+export type Metric = (typeof METRICS)[number];
+
+export interface Selection {
+  split: Split;
+  perGroup: number | null;
+  datasets?: string[];
+}
+
+export interface DatasetInfo {
+  dataset: string;
+  system: string;
+  cases: number;
+  dev: number;
+  test: number;
+  test_per_group: number;
+}
+
+export interface Overview {
+  datasets: DatasetInfo[];
+  cases: number;
+  runs: number;
+}
+
+export interface RunInfo {
+  name: string;
+  method: string;
+  params: Record<string, unknown>;
+  updated: string | null;
+  cases: number;
+  errors: number;
+  test_cases: number;
+  cost_usd: number | null;
+}
+
+export interface SummaryRow {
+  run: string;
+  cases: number;
+  "AC@1": number | null;
+  "Avg@5": number | null;
+  "fine Avg@5": number | null;
+  "fault acc": number | null;
+  seconds: number | null;
+  tool_calls: number | null;
+  refused_calls: number | null;
+  cost_usd: number | null;
+  errors: number;
+}
+
+// a row per run: { run, <dataset or fault type>: value, ... }
+export type BreakdownRow = { run: string } & Record<string, number | string | null>;
+
+export interface Comparison {
+  selected: number;
+  cases: number;
+  summary?: SummaryRow[];
+  datasets?: string[];
+  per_dataset?: Record<string, BreakdownRow[]>;
+  faults?: string[];
+  fault_cases?: Record<string, number>;
+  by_fault?: Record<string, BreakdownRow[]>;
+}
+
+export interface RunResult {
+  rank: number | null;
+  fault: string | null;
+  fault_right: boolean | null;
+  error?: string | null;
+  rank_fine?: number | null;
+}
+
+export interface CaseRow {
+  case_id: string;
+  dataset: string;
+  system: string;
+  split: string;
+  group_index: number;
+  root_cause_service: string;
+  fault: string;
+  fault_type: string;
+  fault_description: string;
+  indicator: string | null;
+  results: Record<string, RunResult>;
+}
+
+export interface CaseInfo {
+  case_id: string;
+  dataset: string;
+  system: string;
+  split: string;
+  sources: string[];
+  candidates: string[];
+  duration_s: number;
+  alert_s: number;
+  runs: string[];
+}
+
+export interface Truth {
+  root_cause_service: string;
+  fault: string;
+  fault_type: string;
+  fault_description: string;
+  indicator: string | null;
+  results: Record<string, RunResult>;
+}
+
+export interface Step {
+  seq: number;
+  kind: "call" | "note" | "answer";
+  tool: string | null;
+  input: Record<string, unknown> | null;
+  output: string | null;
+  is_error: boolean;
+  running?: boolean; // live: a call whose result has not arrived yet
+}
+
+export interface Session {
+  run: string;
+  params: Record<string, unknown>;
+  services: string[];
+  indicators: string[];
+  fault: string | null;
+  evidence: string | null;
+  error: string | null;
+  seconds: number | null;
+  tool_calls: number | null;
+  refused_calls: number | null;
+  cost_usd: number | null;
+  root_causes: { service: string; metric: string }[] | null;
+  turns: number | null;
+  steps: Step[];
+}
+
+type Params = Record<string, string | number | null | undefined | string[]>;
+
+function query(params: Params): string {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value === null || value === undefined) continue;
+    for (const item of Array.isArray(value) ? value : [value]) search.append(key, String(item));
+  }
+  const text = search.toString();
+  return text ? `?${text}` : "";
+}
+
+export class ApiError extends Error {
+  constructor(public status: number, message: string) {
+    super(message);
+  }
+}
+
+async function get<T>(path: string, params: Params = {}): Promise<T> {
+  const response = await fetch(`/api${path}${query(params)}`);
+  if (!response.ok) {
+    let detail = response.statusText;
+    try {
+      const body = await response.json();
+      detail = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail);
+    } catch {
+      // not JSON: keep the status text
+    }
+    throw new ApiError(response.status, detail);
+  }
+  return response.json() as Promise<T>;
+}
+
+function selectionParams(selection: Selection): Params {
+  return { split: selection.split, per_group: selection.perGroup, dataset: selection.datasets };
+}
+
+export interface LiveInfo {
+  id: string;
+  case_id: string;
+  model: string;
+  effort: string;
+  run: string;
+  finished: boolean;
+}
+
+export interface LiveStatus {
+  enabled: boolean;
+  models: string[];
+  efforts: string[];
+  active: LiveInfo | null;
+}
+
+export interface LiveAnswer {
+  services?: string[];
+  fault?: string | null;
+  evidence?: string | null;
+  root_causes?: { service: string; metric: string }[] | null;
+  tool_calls?: number | null;
+  cost_usd?: number | null;
+  seconds?: number;
+}
+
+export type LiveEvent =
+  | ({ type: "started" } & LiveInfo)
+  | { type: "step"; step: Step }
+  | { type: "done"; error: string | null; run: string; answer: LiveAnswer };
+
+async function post<T>(path: string, body: unknown): Promise<T> {
+  const response = await fetch(`/api${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) {
+    let detail = response.statusText;
+    try {
+      const data = await response.json();
+      detail = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail);
+    } catch {
+      // not JSON
+    }
+    throw new ApiError(response.status, detail);
+  }
+  return response.json() as Promise<T>;
+}
+
+export const api = {
+  overview: () => get<Overview>("/overview"),
+  runs: () => get<RunInfo[]>("/runs"),
+  compare: (runs: string[], selection: Selection) =>
+    get<Comparison>("/compare", { run: runs, ...selectionParams(selection) }),
+  cases: (runs: string[], selection: Selection) =>
+    get<CaseRow[]>("/cases", { run: runs, ...selectionParams(selection) }),
+  case: (caseId: string) => get<CaseInfo>(`/cases/${encodeURIComponent(caseId)}`),
+  truth: (caseId: string) => get<Truth>(`/cases/${encodeURIComponent(caseId)}/truth`),
+  session: (caseId: string, run: string) =>
+    get<Session>(`/cases/${encodeURIComponent(caseId)}/runs/${encodeURIComponent(run)}`),
+  liveStatus: () => get<LiveStatus>("/live"),
+  liveStart: (caseId: string, model: string, effort: string) =>
+    post<LiveInfo>("/live", { case_id: caseId, model, effort }),
+  liveEvents: (id: string) => new EventSource(`/api/live/${encodeURIComponent(id)}/events`),
+};

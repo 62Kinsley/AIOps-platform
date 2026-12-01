@@ -126,12 +126,18 @@ def _run_case(method: Method, blind: BlindDataset, case_id: str) -> dict:
         raise
     except Exception as exc:  # one failing case must not end a long run
         prediction, error = Prediction(services=[]), f"{type(exc).__name__}: {exc}"
+    return case_record(case_id, blind.dataset, prediction, time.perf_counter() - started, error)
+
+
+def case_record(case_id: str, dataset: str, prediction: Prediction, seconds: float,
+                error: str | None) -> dict:
+    """One line of predictions.jsonl."""
     return {
         "case_id": case_id,
-        "dataset": blind.dataset,
+        "dataset": dataset,
         "services": [str(s) for s in prediction.services][:KEEP],
         "indicators": [str(s) for s in prediction.indicators][:KEEP],
-        "seconds": round(time.perf_counter() - started, 3),
+        "seconds": round(seconds, 3),
         "error": error,
         "info": prediction.info,
     }

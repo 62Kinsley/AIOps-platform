@@ -16,9 +16,20 @@ aiops-data = "aiops.data.cli:main"
 aiops-monitoring-server = "aiops.monitoring.server:main"
 aiops-knowledge-server = "aiops.knowledge.server:main"
 aiops-eval = "aiops.evaluation.cli:main"
+aiops-dashboard = "aiops.dashboard.cli:main"
+
+[project.optional-dependencies]
+dashboard = [
+    "fastapi>=0.162.5",
+    "psycopg[binary]>=3.3.9",
+    "uvicorn>=0.54.0",
+]
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = [
+    "httpx>=0.29.0",
+    "pytest>=8",
+]
 
 [build-system]
 requires = ["hatchling"]

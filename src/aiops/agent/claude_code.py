@@ -34,7 +34,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterable
+import threading
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -132,19 +133,43 @@ class ClaudeCodeAgent:
         if self.without:  # absent otherwise, so that runs of all seven tools still resume
             self.params["without"] = self.without
 
-    def rank(self, case: BlindCase) -> Prediction:
+    def rank(self, case: BlindCase, on_line: Callable[[str], None] | None = None) -> Prediction:
+        """Investigate one case. ``on_line`` gets each line of the session's stream-json
+        output as it arrives (the dashboard's live view)."""
         with tempfile.TemporaryDirectory(prefix="aiops-agent-") as tmp:
             work = Path(tmp) / "work"  # the session's working directory: empty
             work.mkdir()
             config = Path(tmp) / "mcp.json"
             config.write_text(json.dumps(self.mcp_config()))
-            proc = subprocess.run(self.command(case, config), cwd=work, env=_child_env(),
-                                  stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                  timeout=self.timeout_s)
+            command = self.command(case, config)
+            with open(Path(tmp) / "stderr.txt", "w+") as stderr:
+                proc = subprocess.Popen(command, cwd=work, env=_child_env(),
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=stderr, text=True)
+                timer = threading.Timer(self.timeout_s, proc.kill)
+                timer.start()
+                lines = []
+                try:
+                    for line in proc.stdout:
+                        lines.append(line)
+                        if on_line is not None:
+                            on_line(line.rstrip("\n"))
+                    proc.wait()
+                finally:
+                    timed_out = not timer.is_alive() and proc.returncode == -9
+                    timer.cancel()
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                stderr.seek(0)
+                errors = stderr.read()
+        stdout = "".join(lines)
         if self.transcript_dir is not None:
             self.transcript_dir.mkdir(parents=True, exist_ok=True)
-            (self.transcript_dir / f"{case.case_id}.jsonl").write_text(proc.stdout)
-        return self.parse(proc.stdout, stderr=proc.stderr)
+            (self.transcript_dir / f"{case.case_id}.jsonl").write_text(stdout)
+        if timed_out:
+            raise subprocess.TimeoutExpired(command, self.timeout_s, output=stdout, stderr=errors)
+        return self.parse(stdout, stderr=errors)
 
     def mcp_config(self) -> dict:
         src = str(Path(aiops.__file__).resolve().parents[1])

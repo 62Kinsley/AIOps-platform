@@ -25,10 +25,11 @@ from aiops.agent.claude_code import DEFAULT_MODEL, FULL_NAMES, ClaudeCodeAgent
 from aiops.data.catalog import DATASETS, DataLayout, normalize_dataset
 from aiops.data.dataset import MANIFEST_FILE
 from aiops.evaluation.baselines import AnomalyRanking
+from aiops.evaluation.compare import SCORE_COLUMNS, case_costs, compare
 from aiops.evaluation.runner import (PREDICTIONS_FILE, Method, StopRun, load_predictions,
                                      run_method)
-from aiops.evaluation.scoring import (FAULT_ACC, FAULT_TYPES, SCORES_FILE, SPLITS, macro_mean,
-                                      score_cases, select_cases, summarize, write_scores)
+from aiops.evaluation.scoring import (FAULT_ACC, SCORES_FILE, SPLITS, macro_mean, score_cases,
+                                      select_cases, summarize, write_scores)
 
 METHODS: dict[str, Callable[[DataLayout, argparse.Namespace], Method]] = {
     "anomaly": lambda layout, args: AnomalyRanking(layout),
@@ -42,9 +43,9 @@ SUMMARY_COLUMNS = ["cases", "AC@1", "AC@3", "AC@5", "Avg@5", "fine Avg@5", FAULT
                    "random AC@1"]
 FAULT_COLUMNS = ["cases", "AC@1", "AC@3", "Avg@5", "fine Avg@5", FAULT_ACC]
 # compare: scores (means over datasets), then cost per case and failed cases
-COMPARE_COLUMNS = ["AC@1", "Avg@5", "fine Avg@5", FAULT_ACC,
-                   "calls", "refused", "s/case", "$/case", "errors"]
-FAULT_ORDER = [*FAULT_TYPES.values(), "code"]
+COMPARE_NAMES = {"tool_calls": "calls", "refused_calls": "refused", "seconds": "s/case",
+                 "cost_usd": "$/case"}
+COMPARE_COLUMNS = SCORE_COLUMNS + list(COMPARE_NAMES.values()) + ["errors"]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -168,56 +169,24 @@ def _compare(args, layout: DataLayout, runs_dir: Path) -> int:
           + (f", the {len(common)} of {len(wanted)} selected that every run has"
              if len(common) < len(wanted) else ""))
     print("scores are means over datasets; calls and refused calls are per case\n")
-    rows, scored = [], {}
+    scored = {}
     for name, predictions in runs.items():
         predictions = predictions[predictions["case_id"].isin(common)]
-        cases = scored[name] = score_cases(predictions, layout)
-        mean = macro_mean(summarize(cases))
-        info = [i if isinstance(i, dict) else {} for i in predictions["info"]]
-        rows.append({"run": name, **{m: mean[m] for m in COMPARE_COLUMNS[:4]},
-                     "calls": _mean(i.get("tool_calls") for i in info),
-                     "refused": _mean(len(i["unknown_tool_calls"]) for i in info
-                                      if "unknown_tool_calls" in i),
-                     "s/case": float(predictions["seconds"].mean()),
-                     "$/case": _mean(i.get("cost_usd") for i in info),
-                     "errors": int(predictions["error"].notna().sum())})
-    print(_table(pd.DataFrame(rows), ["run"], COMPARE_COLUMNS))
+        scored[name] = score_cases(predictions, layout).merge(case_costs(predictions),
+                                                              on="case_id", how="left")
+    result = compare(scored)
+    summary = pd.DataFrame(result["summary"]).rename(columns=COMPARE_NAMES)
+    print(_table(summary, ["run"], COMPARE_COLUMNS))
     if args.per_dataset:
-        for metric in ("AC@1", "fine Avg@5", FAULT_ACC):
-            table = []
-            for name, cases in scored.items():
-                summary = summarize(cases)
-                table.append({"run": name, **dict(zip(summary["dataset"], summary[metric])),
-                              "mean": macro_mean(summary)[metric]})
-            frame = pd.DataFrame(table)
+        for metric, rows in result["per_dataset"].items():
             print(f"\n{metric} per dataset")
-            print(_table(frame, ["run"], [d for d in DATASETS if d in frame] + ["mean"]))
+            print(_table(pd.DataFrame(rows), ["run"], result["datasets"] + ["mean"]))
     if args.by_fault:
-        # the same cases in every run, so the same faults
-        counts = next(iter(scored.values()))["fault_type"].value_counts()
-        columns = {f: f"{f} ({counts[f]})" for f in FAULT_ORDER if f in counts}
-        for metric in ("AC@1", FAULT_ACC):
-            table = []
-            for name, cases in scored.items():
-                if metric == "AC@1":
-                    right = cases["rank"] == 1
-                elif cases["predicted_fault"].notna().any():
-                    right = cases["predicted_fault"] == cases["fault_type"]
-                else:  # a method that names no fault types
-                    table.append({"run": name})
-                    continue
-                share = right.groupby(cases["fault_type"]).mean()
-                table.append({"run": name, **{label: share[f] for f, label in columns.items()}})
+        labels = {f: f"{f} ({n})" for f, n in result["fault_cases"].items()}
+        for metric, rows in result["by_fault"].items():
             print(f"\n{metric} per fault type (cases), all datasets pooled")
-            frame = pd.DataFrame(table, columns=["run", *columns.values()])
-            print(_table(frame, ["run"], list(columns.values())))
+            print(_table(pd.DataFrame(rows).rename(columns=labels), ["run"], list(labels.values())))
     return 0
-
-
-def _mean(values) -> float:
-    """The mean of the values that are not None; NaN when there are none."""
-    present = [v for v in values if v is not None]
-    return sum(present) / len(present) if present else math.nan
 
 
 def _report(predictions: pd.DataFrame, layout: DataLayout, run_dir: Path, args) -> int:

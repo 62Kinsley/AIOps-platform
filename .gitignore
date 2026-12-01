@@ -15,3 +15,6 @@ dist/
 .DS_Store
 .idea/
 .vscode/
+
+# Front end (web/): a directory, or a link to one outside an iCloud-synced folder
+node_modules

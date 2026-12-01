@@ -1,0 +1,90 @@
+"""The dashboard's PostgreSQL database: where it is, and its tables."""
+
+from __future__ import annotations
+
+import os
+
+import psycopg
+from psycopg.rows import dict_row
+
+DEFAULT_URL = "postgresql://localhost/aiops"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS cases (
+    case_id            text PRIMARY KEY,
+    dataset            text NOT NULL,
+    system             text NOT NULL,
+    split              text NOT NULL CHECK (split IN ('dev', 'test')),
+    -- position in its (split, root-cause service, fault) group, in id order: 0 is the
+    -- case that --per-group 1 selects
+    group_index        integer NOT NULL,
+    sources            text[] NOT NULL,
+    candidates         text[] NOT NULL,
+    duration_s         integer NOT NULL,
+    alert_s            integer NOT NULL,  -- seconds from the start of the case to the alert
+    -- ground truth
+    root_cause_service text NOT NULL,
+    fault              text NOT NULL,
+    fault_type         text NOT NULL,
+    fault_description  text NOT NULL,
+    indicator          text
+);
+CREATE INDEX IF NOT EXISTS cases_dataset ON cases (dataset);
+
+CREATE TABLE IF NOT EXISTS runs (
+    name     text PRIMARY KEY,
+    method   text NOT NULL,
+    params   jsonb NOT NULL,
+    updated  timestamptz,
+    ingested timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS predictions (
+    run           text NOT NULL REFERENCES runs (name) ON DELETE CASCADE,
+    case_id       text NOT NULL REFERENCES cases (case_id),
+    services      text[] NOT NULL,
+    indicators    text[] NOT NULL,
+    fault         text,
+    evidence      text,
+    error         text,
+    seconds       double precision,
+    tool_calls    double precision,
+    refused_calls double precision,
+    cost_usd      double precision,
+    info          jsonb NOT NULL,
+    -- as scored by aiops.evaluation.scoring.score_cases
+    rank          double precision,  -- of the true root-cause service; null: not ranked
+    rank_fine     double precision,
+    chance_ac1    double precision NOT NULL,
+    PRIMARY KEY (run, case_id)
+);
+CREATE INDEX IF NOT EXISTS predictions_case ON predictions (case_id);
+
+CREATE TABLE IF NOT EXISTS steps (
+    run      text NOT NULL,
+    case_id  text NOT NULL,
+    seq      integer NOT NULL,
+    kind     text NOT NULL CHECK (kind IN ('call', 'note', 'answer')),
+    tool     text,       -- as called, e.g. mcp__aiops-monitoring__detect_anomalies
+    input    jsonb,
+    output   text,       -- what the tool returned
+    is_error boolean NOT NULL DEFAULT false,
+    PRIMARY KEY (run, case_id, seq),
+    FOREIGN KEY (run, case_id) REFERENCES predictions (run, case_id) ON DELETE CASCADE
+);
+"""
+
+
+def database_url(url: str | None = None) -> str:
+    """``url``, or $AIOPS_DATABASE_URL, or a local database named aiops."""
+    return url or os.environ.get("AIOPS_DATABASE_URL") or DEFAULT_URL
+
+
+def connect(url: str | None = None) -> psycopg.Connection:
+    """A connection whose rows come back as dicts."""
+    return psycopg.connect(database_url(url), row_factory=dict_row)
+
+
+def create_schema(conn: psycopg.Connection) -> None:
+    conn.execute(SCHEMA)
+    conn.commit()
