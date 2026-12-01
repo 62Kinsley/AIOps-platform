@@ -31,9 +31,9 @@ from aiops.evaluation.baselines import AnomalyRanking
 from aiops.evaluation.compare import SCORE_COLUMNS, case_costs, compare
 from aiops.evaluation.runner import (PREDICTIONS_FILE, RUN_FILE, Method, StopRun,
                                      load_predictions, run_method)
-from aiops.evaluation.scoring import (FAULT_ACC, SCORES_FILE, SPLITS, macro_mean,
-                                      resolve_cases, score_cases, select_cases, summarize,
-                                      write_scores)
+from aiops.evaluation.scoring import (FAULT_ACC, JOINT_ACC, NOT_RUN, SCORES_FILE, SPLITS,
+                                      add_missing, macro_mean, resolve_cases, score_cases,
+                                      select_cases, summarize, write_scores)
 
 METHODS: dict[str, Callable[[DataLayout, argparse.Namespace], Method]] = {
     "anomaly": lambda layout, args: AnomalyRanking(layout),
@@ -43,9 +43,12 @@ METHODS: dict[str, Callable[[DataLayout, argparse.Namespace], Method]] = {
 AGENT_ONLY = ("without", "prompt", "agent_version", "timeout", "max_tool_calls")
 EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 STOPPED = 3  # exit status of a run that stopped early (e.g. on a usage limit)
-SUMMARY_COLUMNS = ["cases", "AC@1", "AC@3", "AC@5", "Avg@5", "fine Avg@5", FAULT_ACC,
-                   "random AC@1"]
-FAULT_COLUMNS = ["cases", "AC@1", "AC@3", "Avg@5", "fine Avg@5", FAULT_ACC]
+SUMMARY_COLUMNS = ["cases", "AC@1", "AC@3", "AC@5", "Avg@5", "MRR", "fine Avg@5", FAULT_ACC,
+                   JOINT_ACC, "random AC@1"]
+FAULT_COLUMNS = ["cases", "AC@1", "AC@3", "MRR", "fine Avg@5", FAULT_ACC, JOINT_ACC]
+# --by: pooled tables, every dataset's cases of a group together
+GROUPS = {"system": ("system",), "fault-type": ("fault_type",),
+          "service": ("system", "root_cause_service")}
 # compare: scores (means over datasets), then cost per case and failed cases
 COMPARE_NAMES = {"tool_calls": "calls", "refused_calls": "refused", "seconds": "s/case",
                  "cost_usd": "$/case"}
@@ -122,7 +125,11 @@ def _selection_args(parser: argparse.ArgumentParser) -> None:
                         help="at most N cases per dataset, in id order")
     parser.add_argument("--case", nargs="+", metavar="ID",
                         help="just these cases (full ids, or public ones such as OB-0078b4ee)")
-    parser.add_argument("--by-fault", action="store_true", help="also show scores per fault type")
+    parser.add_argument("--by-fault", action="store_true",
+                        help="also show scores per dataset and fault")
+    parser.add_argument("--by", nargs="+", choices=list(GROUPS), default=[],
+                        help="also show scores per system, fault type or root-cause service, "
+                             "all datasets pooled")
 
 
 def _selected(args, layout: DataLayout, datasets: list[str]) -> dict[str, list[str]]:
@@ -198,7 +205,8 @@ def run_selection(args, layout: DataLayout, runs_dir: Path) -> tuple[int, str | 
     if stopped is not None:
         print(f"run stopped: {stopped}\nFinished cases are kept; run the same command again "
               "later to continue.", file=sys.stderr)
-    status = _report(predictions[predictions["case_id"].isin(wanted)], layout, run_dir, args)
+    status = _report(predictions[predictions["case_id"].isin(wanted)], layout, run_dir, args,
+                     cases)
     return (STOPPED, str(stopped)) if stopped is not None else (status, None)
 
 
@@ -224,7 +232,8 @@ def _batch(args, layout: DataLayout, runs_dir: Path) -> int:
     return status
 
 
-BATCH_COLUMNS = ["selected", "done", "errors", "AC@1", FAULT_ACC, "$/case"]
+BATCH_COLUMNS = ["selected", "done", "errors", "not run", "AC@1", FAULT_ACC, JOINT_ACC,
+                 "$/case"]
 
 
 def _run_name(spec, layout: DataLayout) -> str:
@@ -235,21 +244,24 @@ def _batch_row(spec, layout: DataLayout, runs_dir: Path) -> dict:
     """One run of a batch: its selected cases, how many it has predicted, how many failed,
     and its scores on them (means over datasets)."""
     name = _run_name(spec, layout)
-    wanted = {c for ids in _selected(spec, layout, _datasets(spec.dataset, layout)).values()
-              for c in ids}
-    row = {"run": name, "selected": len(wanted), "done": 0, "errors": 0, "AC@1": math.nan,
-           FAULT_ACC: math.nan, "$/case": math.nan}
+    chosen = _selected(spec, layout, _datasets(spec.dataset, layout))
+    wanted = {c for ids in chosen.values() for c in ids}
+    row = {"run": name, "selected": len(wanted), "done": 0, "errors": 0, "not run": len(wanted),
+           "AC@1": math.nan, FAULT_ACC: math.nan, JOINT_ACC: math.nan, "$/case": math.nan}
     if not (runs_dir / name / PREDICTIONS_FILE).is_file():
         return row
     predictions = load_predictions(runs_dir / name)
     predictions = predictions[predictions["case_id"].isin(wanted)]
     if predictions.empty:
         return row
-    mean = macro_mean(summarize(score_cases(predictions, layout)))
+    cases = score_cases(add_missing(predictions, chosen), layout)  # not run: a miss
+    mean = macro_mean(summarize(cases))
     costs = case_costs(predictions)
-    row.update(done=int(predictions["error"].isna().sum()),
-               errors=int(predictions["error"].notna().sum()), **{"AC@1": mean["AC@1"]},
-               **{FAULT_ACC: mean[FAULT_ACC], "$/case": float(costs["cost_usd"].mean())})
+    row.update(done=int((cases["status"] == "ok").sum()),
+               errors=int((cases["status"] == "failed").sum()),
+               **{"not run": int((cases["status"] == NOT_RUN).sum()), "AC@1": mean["AC@1"],
+                  FAULT_ACC: mean[FAULT_ACC], JOINT_ACC: mean[JOINT_ACC],
+                  "$/case": float(costs["cost_usd"].mean())})
     return row
 
 
@@ -304,7 +316,8 @@ def _score(args, layout: DataLayout, runs_dir: Path) -> int:
     predictions = load_predictions(run_dir)
     chosen = _selected(args, layout, _run_datasets(args.dataset, [predictions]))
     wanted = {case_id for ids in chosen.values() for case_id in ids}
-    return _report(predictions[predictions["case_id"].isin(wanted)], layout, run_dir, args)
+    return _report(predictions[predictions["case_id"].isin(wanted)], layout, run_dir, args,
+                   chosen)
 
 
 def _compare(args, layout: DataLayout, runs_dir: Path) -> int:
@@ -342,28 +355,30 @@ def _compare(args, layout: DataLayout, runs_dir: Path) -> int:
     return 0
 
 
-def _report(predictions: pd.DataFrame, layout: DataLayout, run_dir: Path, args) -> int:
-    """Print the scores of ``predictions`` (the selection asked for); the files in the
-    run directory always cover every case the run has predicted."""
+def _report(predictions: pd.DataFrame, layout: DataLayout, run_dir: Path, args,
+            selected: dict[str, list[str]]) -> int:
+    """Print the scores of the selected cases (dataset -> ids), ``predictions`` being the
+    run's predictions of them: a selected case without one counts as a miss (not run).
+    The files in the run directory always cover every case the run has predicted."""
     if predictions.empty:
         print("no predictions to score")
         return 1
-    scored = score_cases(load_predictions(run_dir), layout)
-    write_scores(run_dir, scored)
-    cases = scored[scored["case_id"].isin(predictions["case_id"])]
-    if args.split != "all":
-        cases = cases[cases["split"] == args.split]
-    if cases.empty:
-        print(f"no predictions in the {args.split} split")
-        return 1
+    write_scores(run_dir, score_cases(load_predictions(run_dir), layout))
+    cases = score_cases(add_missing(predictions, selected), layout)
     summary = summarize(cases)
     print(_table(summary, ["dataset"], SUMMARY_COLUMNS, footer=macro_mean(summary)))
     if args.by_fault:
         print()
         print(_table(summarize(cases, by=("dataset", "fault")), ["dataset", "fault"], FAULT_COLUMNS))
-    errors = int(cases["error"].notna().sum())
-    if errors:
-        print(f"{errors} cases failed and count as misses; run again to retry them")
+    for group in getattr(args, "by", None) or []:
+        keys = list(GROUPS[group])
+        print(f"\nper {group}, all datasets pooled")
+        print(_table(summarize(cases, by=keys), keys, FAULT_COLUMNS))
+    failed = int((cases["status"] == "failed").sum())
+    not_run = int((cases["status"] == NOT_RUN).sum())
+    if failed or not_run:
+        print(f"{failed} cases failed and {not_run} were not run; they count as misses. "
+              "Run again to retry them.")
     print(f"scores -> {run_dir / SCORES_FILE}")
     return 0
 

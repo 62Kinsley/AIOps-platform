@@ -7,7 +7,8 @@ never does.
 Metrics, as in RCAEval (``RCAEval/benchmark/evaluation.py``):
 
 - AC@k: the share of cases whose root cause is among the method's top k;
-- Avg@5: the mean of AC@1 ... AC@5.
+- Avg@5: the mean of AC@1 ... AC@5;
+- MRR (not in RCAEval): the mean of 1 / the root cause's rank, 0 when it isn't ranked.
 
 Service level: a ranked name counts as the service before its first underscore,
 with ``-db`` removed (``carts-db`` counts as ``carts``), and only a service's
@@ -25,8 +26,14 @@ candidate services scores: 1 / the number of candidates, on average.
 Fault type (not an RCAEval metric): a method may name the fault type it
 suspects as ``info["fault"]``, one of :data:`FAULT_TYPES`' values or ``unknown``.
 ``fault acc`` is the share of cases where that is the injected fault's type; a
-case without one (a failed case) is a miss. It is blank for a method that names
-none.
+case without one (a failed case) is a miss. ``joint acc`` is the share of cases
+where both are right: the root cause ranked first and the fault type named. Both
+are blank for a method that names no fault types.
+
+Failed cases are never left out. A case whose method raised has an ``error``.
+A selected case the run has not predicted (one that never ran) is added by
+:func:`add_missing`, with the error ``not run``. Both count as misses everywhere,
+and summaries count them (``failed``, ``not run``).
 """
 
 from __future__ import annotations
@@ -48,6 +55,11 @@ SPLITS = ("all", "dev", "test")
 SCORES_FILE = "scores.json"
 CASES_FILE = "case_scores.csv"
 FAULT_ACC = "fault acc"
+JOINT_ACC = "joint acc"
+NOT_RUN = "not run"  # the error of a selected case that has no prediction
+# what macro_mean averages over the rows of a summary
+METRICS = ["AC@1", "AC@3", "AC@5", "Avg@5", "MRR", "fine AC@1", "fine Avg@5", FAULT_ACC,
+           JOINT_ACC, "random AC@1"]
 # the type of each injected fault, as methods name it; RE3's code faults f1-f5 are "code"
 FAULT_TYPES = {"cpu": "cpu", "mem": "memory", "disk": "disk", "delay": "delay", "loss": "loss",
                "socket": "socket"}
@@ -165,9 +177,27 @@ def resolve_cases(layout: DataLayout, case_ids: Iterable[str],
 
 # --------------------------------------------------------------------------- scoring
 
+def add_missing(predictions: pd.DataFrame, selected: dict[str, list[str]]) -> pd.DataFrame:
+    """``predictions`` of the selected cases (dataset -> ids), plus a failed record (error
+    ``not run``) for each selected case they lack, so that it counts as a miss."""
+    wanted = {case_id: dataset for dataset, ids in selected.items() for case_id in ids}
+    predictions = predictions[predictions["case_id"].isin(wanted)]
+    missing = [{"case_id": case_id, "dataset": dataset, "services": [], "indicators": [],
+                "seconds": np.nan, "error": NOT_RUN, "info": {}}
+               for case_id, dataset in wanted.items()
+               if case_id not in set(predictions["case_id"])]
+    if not missing:
+        return predictions
+    return pd.concat([predictions, pd.DataFrame(missing)], ignore_index=True)
+
+
 def score_cases(predictions: pd.DataFrame, layout: DataLayout) -> pd.DataFrame:
-    """One row per predicted case: its truth, split, and where the method ranked the truth."""
+    """One row per case: its truth and split, where the method ranked the truth, and the
+    verdicts (``top1``, ``top3``, ``top5``, ``rr``, ``fault_right``, ``joint_right``). A
+    failed or not-run case has ``status`` failed or not run and is wrong on every count."""
     rows = []
+    names_faults = predictions["info"].map(
+        lambda i: isinstance(i, dict) and i.get("fault") is not None).any()
     for dataset, group in predictions.groupby("dataset", sort=False):
         labels = load_labels(layout.labels, dataset)
         splits = assign_splits(labels)
@@ -179,22 +209,31 @@ def score_cases(predictions: pd.DataFrame, layout: DataLayout) -> pd.DataFrame:
             indicator = None if pd.isna(truth["indicator"]) else truth["indicator"]
             services = service_ranking(record.services)
             info = record.info if isinstance(record.info, dict) else {}
+            rank = rank_of(service, services)
+            error = None if pd.isna(record.error) else record.error
+            fault_right = info.get("fault") == fault_type(truth["fault"]) if names_faults else None
             rows.append({
                 "case_id": record.case_id,
                 "dataset": dataset,
+                "system": blind[record.case_id].system,
                 "split": splits[record.case_id],
+                "status": "ok" if error is None else NOT_RUN if error == NOT_RUN else "failed",
                 "root_cause_service": truth["root_cause_service"],
                 "fault": truth["fault"],
                 "fault_type": fault_type(truth["fault"]),
                 "predicted_fault": info.get("fault"),
                 "indicator": indicator,
-                "rank": rank_of(service, services),
+                "rank": rank,
                 "rank_fine": (rank_of((truth["root_cause_service"], indicator),
                                       indicator_ranking(record.indicators))
                               if indicator else np.nan),
+                "top1": rank == 1, "top3": rank <= 3, "top5": rank <= 5,
+                "rr": 0.0 if np.isnan(rank) else 1 / rank,
+                "fault_right": fault_right,
+                "joint_right": (rank == 1 and fault_right) if names_faults else None,
                 "n_candidates": len(candidates),
                 "chance_ac1": 1 / len(candidates) if service in candidates else 0.0,
-                "error": record.error,
+                "error": error,
                 "predicted_top3": " > ".join(services[:3]),
             })
     return pd.DataFrame(rows)
@@ -210,9 +249,15 @@ def average_accuracy(ranks: pd.Series, k: int = AVG_K) -> float:
     return float(np.mean([accuracy(ranks, j) for j in range(1, k + 1)])) if len(ranks) else np.nan
 
 
+def mean_reciprocal_rank(ranks: pd.Series) -> float:
+    """MRR = mean of 1 / rank, with 0 for a root cause the method didn't rank."""
+    return float((1 / ranks).fillna(0).mean()) if len(ranks) else np.nan
+
+
 def summarize(cases: pd.DataFrame, by: Sequence[str] = ("dataset",)) -> pd.DataFrame:
-    """AC@1/3/5, Avg@5 (service and metric level), fault-type accuracy and the chance
-    reference, per group."""
+    """AC@1/3/5, Avg@5 and MRR (service level), fine AC@1 and Avg@5 (metric level), fault
+    and joint accuracy, the chance reference, and the failed and not-run cases, per group
+    (``dataset``, or e.g. ``system``, ``fault_type``, ``root_cause_service``)."""
     names_faults = "predicted_fault" in cases and cases["predicted_fault"].notna().any()
     rows = []
     for key, group in cases.groupby(list(by), sort=False):
@@ -222,29 +267,37 @@ def summarize(cases: pd.DataFrame, by: Sequence[str] = ("dataset",)) -> pd.DataF
         for k in TOP_K:
             row[f"AC@{k}"] = accuracy(group["rank"], k)
         row["Avg@5"] = average_accuracy(group["rank"])
+        row["MRR"] = mean_reciprocal_rank(group["rank"])
         row["fine AC@1"] = accuracy(fine, 1)
         row["fine Avg@5"] = average_accuracy(fine)
-        row[FAULT_ACC] = (float((group["predicted_fault"] == group["fault_type"]).mean())
-                          if names_faults else np.nan)
+        if names_faults:
+            fault_right = group["predicted_fault"] == group["fault_type"]
+            row[FAULT_ACC] = float(fault_right.mean())
+            row[JOINT_ACC] = float(((group["rank"] == 1) & fault_right).mean())
+        else:  # a method that names no fault types
+            row[FAULT_ACC] = row[JOINT_ACC] = np.nan
         row["random AC@1"] = float(group["chance_ac1"].mean())
-        row["errors"] = int(group["error"].notna().sum())
+        row["errors"] = int(group["error"].notna().sum())  # failed and not run
+        row["not run"] = int((group["error"] == NOT_RUN).sum())
         rows.append(row)
     return pd.DataFrame(rows)
 
 
 def macro_mean(summary: pd.DataFrame) -> dict:
     """Every metric averaged over the rows of a summary (datasets weigh the same)."""
-    metrics = [c for c in summary.columns if "@" in c or c == FAULT_ACC]
+    metrics = [c for c in METRICS if c in summary.columns]
     return {"cases": int(summary["cases"].sum()), **summary[metrics].mean().to_dict(),
-            "errors": int(summary["errors"].sum())}
+            "errors": int(summary["errors"].sum()),
+            "not run": int(summary["not run"].sum()) if "not run" in summary else 0}
 
 
 def write_scores(run_dir: str | Path, cases: pd.DataFrame) -> dict:
     """Write ``scores.json`` and ``case_scores.csv`` for every scored case of a run.
 
     ``scores.json`` has a summary per split (all, dev, test): per dataset, the
-    mean over datasets, and per (dataset, fault). Both files hold ground truth:
-    a scored run directory is label-bearing.
+    mean over datasets, per (dataset, fault), and pooled per system, fault type and
+    root-cause service. ``case_scores.csv`` has every case's verdicts. Both files
+    hold ground truth: a scored run directory is label-bearing.
     """
     run_dir = Path(run_dir)
     scores = {}
@@ -257,6 +310,9 @@ def write_scores(run_dir: str | Path, cases: pd.DataFrame) -> dict:
             "datasets": _records(summary),
             "mean": {k: None if pd.isna(v) else v for k, v in macro_mean(summary).items()},
             "by_fault": _records(summarize(part, by=("dataset", "fault"))),
+            "by_system": _records(summarize(part, by=("system",))),
+            "by_fault_type": _records(summarize(part, by=("fault_type",))),
+            "by_service": _records(summarize(part, by=("system", "root_cause_service"))),
         }
     (run_dir / SCORES_FILE).write_text(json.dumps(scores, indent=2) + "\n")
     cases.to_csv(run_dir / CASES_FILE, index=False)

@@ -43,6 +43,8 @@ export interface SummaryRow {
   "Avg@5": number | null;
   "fine Avg@5": number | null;
   "fault acc": number | null;
+  MRR?: number | null;
+  "joint acc"?: number | null;
   seconds: number | null;
   tool_calls: number | null;
   refused_calls: number | null;

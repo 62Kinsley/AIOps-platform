@@ -126,7 +126,7 @@ function ComparisonView({
 
   const scoreColumns: Column<SummaryRow>[] = [
     { key: "run", title: "Run", render: (r) => label(r.run) },
-    ...(["AC@1", "Avg@5", "fine Avg@5", "fault acc"] as const).map((m) => ({
+    ...(["AC@1", "Avg@5", "MRR", "fine Avg@5", "fault acc", "joint acc"] as const).map((m) => ({
       key: m,
       title: m,
       numeric: true,
