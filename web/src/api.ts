@@ -100,6 +100,28 @@ export interface CaseInfo {
   runs: string[];
 }
 
+export interface Judgment {
+  judge: string;
+  verdict: string;
+  root_cause_reasoning: string;
+  fault_type_reasoning: string;
+  mechanism: string;
+  relies_on_prior: boolean;
+  claims: { claim: string; support: "supported" | "contradicted" | "not_found"; note: string }[];
+  rationale: string;
+}
+
+export interface JudgmentSummary {
+  run: string;
+  judged: number;
+  right_sound: number | null;
+  right_weak: number | null;
+  right_wrong: number | null;
+  wrong: number | null;
+  prior: number | null;
+  claims_supported: number | null;
+}
+
 export interface Truth {
   root_cause_service: string;
   fault: string;
@@ -107,6 +129,7 @@ export interface Truth {
   fault_description: string;
   indicator: string | null;
   results: Record<string, RunResult>;
+  judgments?: Record<string, Judgment[]>; // what LLM judges found of each run's answer
 }
 
 export interface Step {
@@ -234,6 +257,7 @@ export const api = {
   truth: (caseId: string) => get<Truth>(`/cases/${encodeURIComponent(caseId)}/truth`),
   session: (caseId: string, run: string) =>
     get<Session>(`/cases/${encodeURIComponent(caseId)}/runs/${encodeURIComponent(run)}`),
+  judgments: (runs: string[]) => get<JudgmentSummary[]>("/judgments", { run: runs }),
   liveStatus: () => get<LiveStatus>("/live"),
   liveStart: (caseId: string, model: string, effort: string) =>
     post<LiveInfo>("/live", { case_id: caseId, model, effort }),

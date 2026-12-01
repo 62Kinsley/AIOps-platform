@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 
-import { api, type RunResult, type Session, type Step, type Truth } from "../api";
+import { api, type Judgment, type RunResult, type Session, type Step, type Truth } from "../api";
 import { Outcome } from "../components/charts";
 import { count, dollars, duration, seconds } from "../format";
 import { isAgent, paramsOf, runLabel, toolName, toolServer } from "../runs";
@@ -65,6 +65,12 @@ export function CaseReplay() {
   async function reveal() {
     setTruth(await api.truth(caseId));
   }
+
+  // ?reveal=1 opens the case with its answer shown
+  useEffect(() => {
+    if (search.get("reveal")) reveal();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [caseId]);
 
   if (info.error) return <div className="card error-box">{info.error}</div>;
   const c = info.data;
@@ -164,6 +170,7 @@ export function CaseReplay() {
             label={label(s.run)}
             shown={shown}
             result={truth?.results[s.run]}
+            judgments={truth?.judgments?.[s.run]}
           />
         ))}
       </div>
@@ -194,6 +201,7 @@ function SessionColumn(props: {
   label: string;
   shown: number;
   result: RunResult | undefined;
+  judgments: Judgment[] | undefined;
 }) {
   const { session, shown, result } = props;
   const steps = session.steps.slice(0, shown);
@@ -235,7 +243,59 @@ function SessionColumn(props: {
         )}
       </ol>
       {!steps.length && <p className="note">Press Play to replay the investigation.</p>}
+      {(props.judgments ?? []).map((j) => (
+        <JudgeCard key={j.judge} judgment={j} />
+      ))}
     </section>
+  );
+}
+
+const VERDICTS: Record<string, { label: string; right: boolean | null }> = {
+  right_for_right_reasons: { label: "right for the right reasons", right: true },
+  right_for_weak_reasons: { label: "right, but weakly argued", right: null },
+  right_for_wrong_reasons: { label: "right for the wrong reasons", right: false },
+  wrong_answer: { label: "wrong answer", right: false },
+};
+const SUPPORT = { supported: "✓", contradicted: "✗", not_found: "?" } as const;
+
+/** What an LLM judge found of the answer: shown only once the truth is revealed. */
+export function JudgeCard({ judgment }: { judgment: Judgment }) {
+  const verdict = VERDICTS[judgment.verdict] ?? { label: judgment.verdict, right: null };
+  const supported = judgment.claims.filter((c) => c.support === "supported").length;
+  return (
+    <div className="answer" style={{ marginTop: 8 }}>
+      <div>
+        <strong>Judge</strong> <span className="note">({judgment.judge})</span>:{" "}
+        <span className={verdict.right === true ? "ok" : verdict.right === false ? "bad" : ""}>
+          <span className="mark" aria-hidden>
+            {verdict.right === true ? "✓" : verdict.right === false ? "✗" : "~"}
+          </span>{" "}
+          {verdict.label}
+        </span>
+      </div>
+      <div className="note" style={{ fontSize: 12 }}>
+        root cause {judgment.root_cause_reasoning} · fault type {judgment.fault_type_reasoning} ·
+        mechanism {judgment.mechanism}
+        {judgment.relies_on_prior ? " · relies on prior knowledge" : ""}
+      </div>
+      <p className="evidence">{judgment.rationale}</p>
+      <details className="step-output">
+        <summary>
+          Claims: {supported} of {judgment.claims.length} found in the tool outputs
+        </summary>
+        <ul style={{ margin: "6px 0 0", paddingLeft: 18, fontSize: 13 }}>
+          {judgment.claims.map((c, i) => (
+            <li key={i}>
+              <span className={c.support === "supported" ? "ok" : "bad"}>
+                <span className="mark" aria-hidden>{SUPPORT[c.support]}</span>{" "}
+                {c.support.replace("_", " ")}
+              </span>
+              : {c.claim} {c.note && <span className="note">({c.note})</span>}
+            </li>
+          ))}
+        </ul>
+      </details>
+    </div>
   );
 }
 

@@ -19,6 +19,10 @@ run on Claude Code's headless mode ([below](#rca-agent)).
 **Model comparison and ablations:** the same agent on smaller models and with tools taken
 away, to see where its accuracy comes from ([below](#model-comparison-and-ablations)).
 
+**LLM-as-a-judge:** an LLM reads each answer, its evidence and the data the tools returned,
+and judges whether the answer was right for the right reasons
+([below](#llm-as-a-judge)).
+
 **Dashboard:** React, TypeScript, FastAPI and PostgreSQL. It shows every run's scores,
 replays the agents' investigations step by step, and runs the agent live on a case
 ([below](#dashboard)).
@@ -343,7 +347,9 @@ What the numbers say:
 values worked out by hand on synthetic cases (AC@k, Avg@5, MRR, fine, fault and joint
 accuracy, the breakdowns, failed and not-run cases), the split and the per-group selection, the runner's resume and error handling, label isolation of the
 method side, and the command line (`run`, `score`, `compare`) on the synthetic mirror.
-`tests/test_batch.py` covers plans and their checks, reading reset times, waiting out a
+`tests/test_judge.py` runs the judge against a fake `claude` CLI. It covers the judge's
+input, both perturbations, the isolation checks, usage limits, the summaries, Cohen's
+kappa, and judging from the command line. `tests/test_batch.py` covers plans and their checks, reading reset times, waiting out a
 limit, retries, the wait budget, and a batch from the command line.
 
 ## RCA agent
@@ -654,6 +660,96 @@ nor traces, so the last row leaves it out.
   prices was $64 in all, $0.87 of it for Haiku. They took 5.5 hours, 3.5 of them spent
   waiting for the 5-hour limit to reset.
 
+## LLM-as-a-judge
+
+The scores say whether an answer is right. `aiops-eval judge` asks whether it was right
+for the right reasons. An LLM reads:
+- the ground truth;
+- the answer and its evidence;
+- every tool call the agent made, with what the tool returned.
+
+It then judges the reasoning.
+
+```bash
+uv run aiops-eval judge agent-opus-5-5-medium-v3 --split test --per-group 1   # Sonnet 5.5 judges
+uv run aiops-eval judge agent-opus-5-5-medium-v3 --case RE2-OB-0078b4ee --judge-model claude-opus-5-5
+uv run aiops-eval judge agent-opus-5-5-medium-v3 --case RE2-OB-0078b4ee --perturb swap-data
+uv run aiops-eval judge agent-opus-5-5-medium-v3 --agreement judge-sonnet-5-5-medium judge-opus-5-5-medium
+```
+
+**How it works.** The judge runs in a `claude -p` session with no tool and no MCP server,
+and reads its input from stdin. The session is checked as the agent's is: it must have no
+tools, and it must run the requested model. The judge answers in a fixed JSON form:
+- **Claims:** the evidence's factual claims, each checked against the tool outputs:
+  supported, contradicted or not found.
+- **Reasoning:** whether the reasoning establishes the root cause, telling it from the
+  services that only show symptoms, and the fault type: sound, weak or unsound.
+- **Mechanism:** whether the evidence describes what the true fault did: matches, partly
+  or misses.
+- **Prior:** whether the answer leans on anything but the data, such as what a benchmark
+  contains or a guess.
+- **Verdict:** right for the right reasons, right but weakly argued, right for the wrong
+  reasons, or wrong answer.
+
+A judge runs through the evaluation runner like a method. So judging resumes, runs answers
+in parallel and stops cleanly on a usage limit. Judgments are kept in
+`runs/<run>/judgments/<judge>/`. The judge's prompt, its schema and its input format are
+hashed into its parameters. The judge reads the labels, so this is evaluator-side code.
+
+**Results.** Sonnet 5.5 judged the answers of all three models on the 192 test cases of the
+model comparison: RE1 and RE2 from v3, and RE3 from v4. Shares are of the 192 cases.
+
+| Agent | Right for the right reasons | Right, weakly argued | Right for the wrong reasons | Wrong answer | Claims found in the tool outputs | Relies on prior |
+|---|---:|---:|---:|---:|---:|---:|
+| Opus 5.5 | 61% | 34% | 3% | 2% | 93% | 14% |
+| Sonnet 5.5 | 28% | 59% | 8% | 4% | 88% | 11% |
+| Haiku 5.5 | 54% | 40% | 3% | 4% | 92% | 3% |
+
+- **Sonnet's answers are right, but weakly argued.** Its root causes are nearly as often
+  right as Haiku's (AC@1 0.95 and 0.96). But 59% of its answers are right and weakly
+  argued, against 34% for Opus. It makes the fewest calls (2.9 per case, Haiku 7.2), so
+  its evidence rarely rules out the alternatives. The scores put Sonnet and Haiku level;
+  the judge shows how they differ.
+- **Most unsupported claims are real.** Three kinds come up:
+  - architecture stated without looking it up, such as "checkoutservice does not call
+    adservice", the claim behind RE1-OB's adservice misses;
+  - onsets in the wrong order;
+  - RE1 disk faults named CPU by default (RE1 records no disk I/O). The judge mostly marks
+    these "relies on prior": a guess, not data.
+
+  Tool outputs longer than 12,000 characters are cut in the judge's input. That happened in
+  1% of the inputs, so cutting explains little.
+- **Fault-type reasoning** is sound in 81–91% of RE2 answers and 57–68% of RE1 answers, but
+  only 22–48% of RE3 ones. Code faults are often named from a restart, or from new log
+  lines that are not exceptions.
+- **The judge reads RCAEval's naming rule more strictly.** In 2 cases the agent ranked
+  `carts-db` or `orders-db` first. For RCAEval that counts as `carts` and `orders`, the
+  root causes; for the judge it is a wrong answer.
+
+**Can the judge be trusted?**
+- **Corrupted inputs.** 25 Opus answers had been judged right for the right reasons; each
+  was judged again with corrupted input.
+  - The tool outputs swapped for another case's: all 25 caught, every one judged right for
+    the wrong reasons. The claims found fell from 95% to 18%.
+  - The evidence's numbers tripled: all 25 had claims flagged, and 24 lost their verdict.
+    The claims found fell to 44%.
+- **A second judge.** Opus 5.5 judged 45 of the same answers. The verdict was the same in
+  80% (Cohen's kappa 0.64). The two never differ on a wrong answer. They differ mostly on
+  the line between sound and weak: Sonnet was the stricter in 6 cases, Opus in 2.
+- **Against the scores.** The judge called an answer wrong exactly when the scores did, in
+  574 of 576 cases. The two others are the `-db` cases above.
+- **The leak case.** The answer that admitted "relying on my recollection that RE3 cases in
+  this benchmark are code faults" was flagged as relying on prior, and judged weakly argued.
+- **Caveats.**
+  - Each answer was judged once.
+  - The judge sees the ground truth. That lets it check the mechanism, but may tilt it
+    towards right answers.
+  - Sound against weak is the least reliable call.
+  - Sonnet also judged Sonnet's own answers. A preference for its own would have favoured
+    Sonnet, which came out lowest, so it can't explain the result.
+- **Cost.** 673 judgments, $36 at API prices: $0.05 per Sonnet judgment and $0.12 per Opus
+  one.
+
 ## Dashboard
 
 A web dashboard over the runs: React and TypeScript in `web/`, a FastAPI service in
@@ -661,15 +757,17 @@ A web dashboard over the runs: React and TypeScript in `web/`, a FastAPI service
 
 - **Overview:** headline figures, then one comparison side by side: the models, the
   ablations, RE3 before and after the case-id fix, or the agent's versions. It shows
-  scores, cost per case, the scores per fault type and per dataset, and the runs in the
-  database. Every chart switches to its table. `?compare=case-ids` opens a comparison
+  scores, cost per case, the scores per fault type and per dataset, the LLM judge's
+  verdicts, and the runs in the database. Every chart switches to its table. `?compare=case-ids` opens a comparison
   directly.
 - **Cases:** every case with its ground truth and what up to three runs answered. Filter by
   dataset, split, fault type, or where the runs disagree.
 - **Case replay:** the chosen runs' investigations of one case, side by side, step by
   step. Each step shows the tool, its arguments and what it returned, and the replay ends
   on each run's answer and evidence. The ground truth stays hidden until you reveal it.
-  `?step=all` opens a replay with every step shown.
+  The reveal also shows what the LLM judge found of each answer: its verdict, its
+  rationale, and each claim, found or not in the tool outputs. `?step=all` opens a replay
+  with every step shown, and `?reveal=1` opens it with the answer revealed.
 - **Live run:** runs the agent on a case now, as `aiops-eval run agent` does (the seven
   tools, the same isolation and checks), and streams its steps as they happen. It uses the
   plan's quota, so only one session runs at a time. Haiku costs about half a cent a case.

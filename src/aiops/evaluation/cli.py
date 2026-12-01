@@ -5,6 +5,7 @@
     aiops-eval score anomaly --split test --by-fault    # re-score a finished run
     aiops-eval compare anomaly anomaly-common --split test --per-group 1
     aiops-eval batch benchmarks/model-comparison.toml --dry-run   # a plan of runs
+    aiops-eval judge agent-opus-5-5-medium-v3 --split test --per-group 1   # LLM-as-a-judge
 
 A run lives in <data dir>/runs/<name>/ (name: --name, default the method):
 run.json and predictions.jsonl, which are label-free, and after scoring
@@ -97,6 +98,19 @@ def main(argv: list[str] | None = None) -> int:
     batch.add_argument("--ingest", action="store_true",
                        help="load each finished run into the dashboard database")
 
+    judge = sub.add_parser("judge", help="LLM-as-a-judge: were the answers right for the right "
+                                         "reasons?")
+    judge.add_argument("runs", nargs="+", metavar="RUN", help="agent runs to judge")
+    _selection_args(judge)
+    judge.add_argument("--judge-model", default="claude-sonnet-5-5",
+                       help="the judge's model (default: %(default)s)")
+    judge.add_argument("--judge-effort", default="medium", choices=EFFORTS)
+    judge.add_argument("--perturb", choices=["swap-data", "tamper-numbers"],
+                       help="judge corrupted inputs, to check the judge itself")
+    judge.add_argument("--jobs", type=int, default=2, help="judgments at once (default: 2)")
+    judge.add_argument("--agreement", nargs=2, metavar="JUDGE",
+                       help="compare two judges' verdicts on the cases both judged, and stop")
+
     compare = sub.add_parser("compare", help="score runs side by side on the cases they all have")
     compare.add_argument("runs", nargs="+", metavar="RUN", help="run names, e.g. anomaly")
     _selection_args(compare)
@@ -107,8 +121,8 @@ def main(argv: list[str] | None = None) -> int:
     layout = DataLayout(args.data_dir) if args.data_dir else DataLayout.default()
     runs_dir = args.runs_dir or layout.root / "runs"
     try:
-        return {"run": _run, "score": _score, "compare": _compare, "batch": _batch}[args.command](
-            args, layout, runs_dir)
+        return {"run": _run, "score": _score, "compare": _compare, "batch": _batch,
+                "judge": _judge}[args.command](args, layout, runs_dir)
     except (FileNotFoundError, KeyError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
@@ -309,6 +323,74 @@ def _ingester(layout: DataLayout, runs_dir: Path):
         except Exception as error:  # the run is kept; `aiops-dashboard ingest` loads it later
             print(f"warning: not loaded into the dashboard database: {error}", file=sys.stderr)
     return ingest
+
+
+JUDGE_COLUMNS = {"selected": "selected", "judged": "judged",
+                 "right_for_right_reasons": "right, sound", "right_for_weak_reasons": "right, weak",
+                 "right_for_wrong_reasons": "right, wrong reasons", "wrong_answer": "wrong",
+                 "claims supported": "claims ok", "with unsupported": "w/ unsupported",
+                 "relies on prior": "prior", "verdict agrees": "agrees", "$/judgment": "$/judgment"}
+
+
+def _judge(args, layout: DataLayout, runs_dir: Path) -> int:
+    """Judge the selected answers of each run, then print what the judge found."""
+    from aiops.evaluation.judge import (Judge, JUDGMENTS_DIR, cohen_kappa, load_judgments,
+                                        summarize_judgments)
+
+    if args.agreement:
+        for name in args.runs:
+            a, b = (load_judgments(runs_dir / name, j) for j in args.agreement)
+            both = a[a["error"].isna()].merge(b[b["error"].isna()], on="case_id",
+                                               suffixes=("_a", "_b"))
+            if both.empty:
+                print(f"{name}: no case judged by both")
+                continue
+            same = float((both["verdict_a"] == both["verdict_b"]).mean())
+            kappa = cohen_kappa(both["verdict_a"], both["verdict_b"])
+            print(f"{name}: {len(both)} cases judged by both; same verdict in {same:.0%}, "
+                  f"Cohen's kappa {kappa:.2f}")
+            print(pd.crosstab(both["verdict_a"].rename(args.agreement[0]),
+                              both["verdict_b"].rename(args.agreement[1])).to_string())
+        return 0
+    rows, status = [], 0
+    for name in args.runs:
+        run_dir = runs_dir / name
+        judge = Judge(layout, run_dir, model=args.judge_model, effort=args.judge_effort,
+                      perturb=args.perturb)
+        chosen = _selected(args, layout, _run_datasets(args.dataset, [load_predictions(run_dir)]))
+        selected = sum(len(ids) for ids in chosen.values())
+        todo = {d: judge.judgeable(ids) for d, ids in chosen.items()}
+        out_dir = run_dir / JUDGMENTS_DIR / judge.name
+        total = sum(len(ids) for ids in todo.values())
+        print(f"{judge.name} on {total} answers of {name} ({selected} selected) -> {out_dir}",
+              flush=True)
+        failed = []
+        try:
+            run_method(judge, todo, layout, out_dir, jobs=args.jobs,
+                       progress=lambda case_id, error: failed.append(case_id) if error else None)
+        except StopRun as stop:
+            print(f"judging stopped: {stop}\nFinished judgments are kept; run the same command "
+                  "again later to continue.", file=sys.stderr)
+            status = STOPPED
+        if failed:
+            print(f"  {len(failed)} judgments failed; run again to retry them", file=sys.stderr)
+        wanted = {c for ids in chosen.values() for c in ids}
+        if (out_dir / PREDICTIONS_FILE).is_file():
+            judgments = load_judgments(run_dir, judge.name)
+            judgments = judgments[judgments["case_id"].isin(wanted)]
+        else:
+            judgments = pd.DataFrame(columns=["case_id", "error", "verdict", "answer_right",
+                                              "relies_on_prior", "claims", "unsupported",
+                                              "cost_usd"])
+        rows.append({"run": name, **summarize_judgments(judgments, selected)})
+        if status == STOPPED:
+            break
+    print()
+    print("shares of the selected cases; claims ok: the share of the evidence's claims the "
+          "judge found in the tool outputs; agrees: the judge's right/wrong against the scores")
+    frame = pd.DataFrame(rows).rename(columns=JUDGE_COLUMNS)
+    print(_table(frame, ["run"], list(JUDGE_COLUMNS.values())))
+    return status
 
 
 def _score(args, layout: DataLayout, runs_dir: Path) -> int:

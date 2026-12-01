@@ -72,6 +72,25 @@ CREATE TABLE IF NOT EXISTS steps (
     PRIMARY KEY (run, case_id, seq),
     FOREIGN KEY (run, case_id) REFERENCES predictions (run, case_id) ON DELETE CASCADE
 );
+
+-- LLM-as-a-judge (aiops-eval judge): what a judge found of an answer; it holds the truth too
+CREATE TABLE IF NOT EXISTS judgments (
+    run                  text NOT NULL,
+    case_id              text NOT NULL,
+    judge                text NOT NULL,
+    verdict              text,
+    answer_right         boolean,
+    root_cause_reasoning text,
+    fault_type_reasoning text,
+    mechanism            text,
+    relies_on_prior      boolean,
+    claims               jsonb,
+    rationale            text,
+    error                text,
+    cost_usd             double precision,
+    PRIMARY KEY (run, case_id, judge),
+    FOREIGN KEY (run, case_id) REFERENCES predictions (run, case_id) ON DELETE CASCADE
+);
 """
 
 

@@ -1,7 +1,14 @@
 import { useState } from "react";
 import { useSearchParams } from "react-router-dom";
 
-import { api, type BreakdownRow, type Comparison, type RunInfo, type SummaryRow } from "../api";
+import {
+  api,
+  type BreakdownRow,
+  type Comparison,
+  type JudgmentSummary,
+  type RunInfo,
+  type SummaryRow,
+} from "../api";
 import {
   ChartCard,
   DataTable,
@@ -32,6 +39,10 @@ export function Overview() {
   const comparison = useApi<Comparison | null>(
     () => (names.length ? api.compare(names, preset.selection) : Promise.resolve(null)),
     JSON.stringify([names, preset.selection]),
+  );
+  const judged = useApi(
+    () => (names.length ? api.judgments(names) : Promise.resolve([])),
+    `judgments-${names.join()}`,
   );
 
   const opus = headline.data?.summary?.[0];
@@ -102,6 +113,12 @@ export function Overview() {
       )}
       {comparison.data && comparison.data.summary && (
         <ComparisonView data={comparison.data} label={label} busy={comparison.loading} />
+      )}
+      {judged.data && judged.data.length > 0 && (
+        <JudgeView
+          rows={[...judged.data].sort((a, b) => names.indexOf(a.run) - names.indexOf(b.run))}
+          label={label}
+        />
       )}
       {runs.data && <RunList runs={runs.data} label={label} />}
     </>
@@ -237,6 +254,46 @@ function ComparisonView({
           </div>
         </section>
       )}
+    </div>
+  );
+}
+
+function JudgeView({ rows, label }: { rows: JudgmentSummary[]; label: (name: string) => string }) {
+  const columns: Column<JudgmentSummary>[] = [
+    { key: "run", title: "Run", render: (r) => label(r.run) },
+    { key: "judged", title: "Judged", numeric: true, render: (r) => String(r.judged) },
+    { key: "sound", title: "Right, sound", numeric: true, render: (r) => percent(r.right_sound) },
+    { key: "weak", title: "Right, weak", numeric: true, render: (r) => percent(r.right_weak) },
+    { key: "wrongr", title: "Right, wrong reasons", numeric: true,
+      render: (r) => percent(r.right_wrong) },
+    { key: "wrong", title: "Wrong", numeric: true, render: (r) => percent(r.wrong) },
+    { key: "claims", title: "Claims found", numeric: true,
+      render: (r) => percent(r.claims_supported) },
+    { key: "prior", title: "Relies on prior", numeric: true, render: (r) => percent(r.prior) },
+  ];
+  return (
+    <div style={{ marginTop: 16 }}>
+      <ChartCard
+        title="LLM judge: right for the right reasons?"
+        note="Sonnet 5.5 read each answer, its evidence and the tool outputs. Shares of the judged answers of each run."
+        chart={
+          <div className="grid-2">
+            <HBars
+              title="Right for the right reasons"
+              max={1}
+              format={percent}
+              bars={rows.map((r) => ({ key: r.run, label: label(r.run), value: r.right_sound }))}
+            />
+            <HBars
+              title="Evidence claims found in the tool outputs"
+              max={1}
+              format={percent}
+              bars={rows.map((r) => ({ key: r.run, label: label(r.run), value: r.claims_supported }))}
+            />
+          </div>
+        }
+        table={<DataTable columns={columns} rows={rows} rowKey={(r) => r.run} />}
+      />
     </div>
   );
 }
