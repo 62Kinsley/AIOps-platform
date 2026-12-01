@@ -273,3 +273,31 @@ def test_judgments_are_loaded_and_shown_with_the_truth(incident_layout, database
     assert summary == [{"run": "agent-opus-5-5-medium", "judged": 1, "right_sound": 1.0,
                         "right_weak": 0.0, "right_wrong": 0.0, "wrong": 0.0, "prior": 0.0,
                         "claims_supported": 0.5}]
+
+
+def test_people_annotate_a_sample_of_answers(incident_layout, database, loaded, planted_case_id,
+                                             tmp_path):
+    _, runs = loaded
+    notes = runs / "annotations"
+    notes.mkdir(exist_ok=True)
+    (notes / "sample.json").write_text(json.dumps({
+        "judge": "judge-sonnet-5-5-medium",
+        "cases": [{"run": "agent-opus-5-5-medium", "case_id": planted_case_id}]}))
+    client = TestClient(create_app(database, layout=incident_layout, runs_dir=runs))
+    listed = client.get("/api/annotations", params={"annotator": "alice"}).json()
+    assert listed["cases"] == [{"run": "agent-opus-5-5-medium", "case_id": planted_case_id,
+                                "done": False}]
+    note = {"run": "agent-opus-5-5-medium", "case_id": planted_case_id, "annotator": "alice",
+            "verdict": "right_for_weak_reasons", "evidence": "insufficient", "notes": "thin"}
+    assert client.post("/api/annotations", json=note).status_code == 200
+    assert client.post("/api/annotations", json={**note, "verdict": "right_for_right_reasons"}
+                       ).status_code == 200  # a later grade replaces the earlier one
+    saved = client.get(f"/api/annotations/agent-opus-5-5-medium/{planted_case_id}",
+                       params={"annotator": "alice"}).json()
+    assert saved["verdict"] == "right_for_right_reasons" and saved["evidence"] == "insufficient"
+    assert client.get("/api/annotations", params={"annotator": "alice"}).json()["cases"][0]["done"]
+    assert len((notes / "alice.jsonl").read_text().splitlines()) == 2  # kept as written
+    for bad, status in [({"verdict": "great"}, 422), ({"evidence": "fine"}, 422),
+                        ({"annotator": "a b"}, 422), ({"case_id": "RE2-OB-00000000"}, 404)]:
+        assert client.post("/api/annotations", json={**note, **bad}).status_code == status
+    assert TestClient(create_app(database)).get("/api/annotations").status_code == 503

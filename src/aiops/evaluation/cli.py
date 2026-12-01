@@ -110,6 +110,12 @@ def main(argv: list[str] | None = None) -> int:
     judge.add_argument("--jobs", type=int, default=2, help="judgments at once (default: 2)")
     judge.add_argument("--agreement", nargs=2, metavar="JUDGE",
                        help="compare two judges' verdicts on the cases both judged, and stop")
+    judge.add_argument("--sample", type=int, metavar="N",
+                       help="write a sample of about N judged answers for people to annotate "
+                            "(runs/annotations/sample.json), and stop")
+    judge.add_argument("--human", metavar="ANNOTATOR",
+                       help="compare the judge with a person's annotations "
+                            "(runs/annotations/ANNOTATOR.jsonl), and stop")
 
     compare = sub.add_parser("compare", help="score runs side by side on the cases they all have")
     compare.add_argument("runs", nargs="+", metavar="RUN", help="run names, e.g. anomaly")
@@ -328,15 +334,55 @@ def _ingester(layout: DataLayout, runs_dir: Path):
 JUDGE_COLUMNS = {"selected": "selected", "judged": "judged",
                  "right_for_right_reasons": "right, sound", "right_for_weak_reasons": "right, weak",
                  "right_for_wrong_reasons": "right, wrong reasons", "wrong_answer": "wrong",
-                 "claims supported": "claims ok", "with unsupported": "w/ unsupported",
-                 "relies on prior": "prior", "verdict agrees": "agrees", "$/judgment": "$/judgment"}
+                 "claims supported": "claims ok", "hallucinated": "hallucinated",
+                 "insufficient": "insufficient", "relies on prior": "prior",
+                 "verdict agrees": "agrees", "$/judgment": "$/judgment"}
 
 
 def _judge(args, layout: DataLayout, runs_dir: Path) -> int:
     """Judge the selected answers of each run, then print what the judge found."""
-    from aiops.evaluation.judge import (Judge, JUDGMENTS_DIR, cohen_kappa, load_judgments,
-                                        summarize_judgments)
+    from aiops.evaluation.judge import (ANNOTATIONS_DIR, JUDGMENTS_DIR, SAMPLE_FILE, Judge,
+                                        annotation_sample, cohen_kappa, human_agreement,
+                                        load_annotations, load_judgments, summarize_judgments)
 
+    judge_name = (f"judge-{args.judge_model.removeprefix('claude-')}"
+                  + (f"-{args.judge_effort}" if args.judge_effort else ""))
+    if args.sample:
+        chosen = {}
+        for name in args.runs:
+            j = load_judgments(runs_dir / name, judge_name)
+            wanted = {c for ids in _selected(args, layout, _run_datasets(
+                args.dataset, [load_predictions(runs_dir / name)])).values() for c in ids}
+            chosen[name] = j[j["case_id"].isin(wanted)]
+        sample = annotation_sample(chosen, args.sample)
+        out = runs_dir / ANNOTATIONS_DIR / SAMPLE_FILE
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps({"judge": judge_name,
+                                   "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                   "cases": sample}, indent=2) + "\n")
+        print(f"{len(sample)} answers to annotate -> {out}\nAnnotate them in the dashboard "
+              "(Annotate page), then: aiops-eval judge ... --human <your name>")
+        return 0
+    if args.human:
+        path = runs_dir / ANNOTATIONS_DIR / f"{args.human}.jsonl"
+        human = load_annotations(path)
+        judged = pd.concat([load_judgments(runs_dir / name, judge_name).assign(run=name)
+                            for name in args.runs], ignore_index=True)
+        result = human_agreement(judged[judged["error"].isna()], human)
+        if not result["answers"]:
+            print(f"no answer both judged by {judge_name} and annotated in {path}")
+            return 1
+        print(f"{judge_name} against {args.human}, {result['answers']} answers:")
+        for key in ("verdict", "sound", "evidence"):
+            print(f"  {key}: same in {result[key + ' agreement']:.0%}, "
+                  f"Cohen's kappa {result[key + ' kappa']:.2f}")
+        print(f"  hallucinations: the judge caught {result['hallucination recall']:.0%} of those "
+              f"the annotator found; {result['hallucination precision']:.0%} of the judge's were "
+              "confirmed")
+        pairs = result["pairs"]
+        print(pd.crosstab(pairs["verdict_judge"].rename("judge"),
+                          pairs["verdict_human"].rename(args.human)).to_string())
+        return 0
     if args.agreement:
         for name in args.runs:
             a, b = (load_judgments(runs_dir / name, j) for j in args.agreement)
@@ -381,7 +427,7 @@ def _judge(args, layout: DataLayout, runs_dir: Path) -> int:
         else:
             judgments = pd.DataFrame(columns=["case_id", "error", "verdict", "answer_right",
                                               "relies_on_prior", "claims", "unsupported",
-                                              "cost_usd"])
+                                              "contradicted", "not_found", "cost_usd"])
         rows.append({"run": name, **summarize_judgments(judgments, selected)})
         if status == STOPPED:
             break

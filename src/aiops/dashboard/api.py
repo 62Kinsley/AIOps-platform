@@ -9,8 +9,11 @@ and streams its steps (see :mod:`aiops.dashboard.live`).
 
 from __future__ import annotations
 
+import json
 import math
+import threading
 from collections.abc import Iterator
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -18,12 +21,14 @@ import pandas as pd
 import psycopg
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from aiops.data.catalog import DataLayout
 from aiops.dashboard.db import connect
 from aiops.dashboard.live import EFFORTS, MODELS, Busy, LiveRunner
 from aiops.evaluation.compare import COST_COLUMNS, compare
+from aiops.evaluation.judge import (ANNOTATION_FIELDS, ANNOTATIONS_DIR, SAMPLE_FILE,
+                                    load_annotations)
 from aiops.evaluation.scoring import SPLITS
 
 Runs = Annotated[list[str], Query(alias="run", description="run names; repeat for several")]
@@ -56,6 +61,16 @@ class LiveRequest(BaseModel):
     effort: str = "medium"
 
 
+class Annotation(BaseModel):
+    """A person's reading of one answer, with the judge's rubric."""
+    run: str
+    case_id: str
+    annotator: str = Field(pattern=r"^[A-Za-z0-9_-]{1,40}$")
+    verdict: str
+    evidence: str
+    notes: str = ""
+
+
 def create_app(database_url: str | None = None, static_dir: Path | None = None,
                layout: DataLayout | None = None, runs_dir: Path | None = None) -> FastAPI:
     """The app. With a data layout it can also run the agent live (``/api/live``),
@@ -65,6 +80,58 @@ def create_app(database_url: str | None = None, static_dir: Path | None = None,
     app.state.database_url = database_url
     live = (LiveRunner(layout, runs_dir or layout.root / "runs", database_url)
             if layout is not None else None)
+    # people's annotations of a sample of judged answers (aiops-eval judge --sample)
+    notes_dir = (runs_dir or layout.root / "runs") / ANNOTATIONS_DIR if layout is not None else None
+    notes_lock = threading.Lock()
+
+    def annotations() -> Path:
+        if notes_dir is None:
+            raise HTTPException(503, "annotations are off: serve with a data directory")
+        return notes_dir
+
+    def sample() -> dict:
+        path = annotations() / SAMPLE_FILE
+        if not path.is_file():
+            raise HTTPException(404, "no sample to annotate: make one with aiops-eval judge "
+                                     "RUN ... --sample N")
+        return json.loads(path.read_text())
+
+    @app.get("/api/annotations")
+    def annotation_list(annotator: str = Query("", pattern=r"^[A-Za-z0-9_-]{0,40}$")) -> dict:
+        """The sample to annotate, and which answers this person has annotated."""
+        chosen = sample()
+        path = annotations() / f"{annotator}.jsonl"
+        done = ({(r["run"], r["case_id"]) for r in load_annotations(path).to_dict("records")}
+                if annotator and path.is_file() else set())
+        return {"judge": chosen["judge"],
+                "cases": [{**c, "done": (c["run"], c["case_id"]) in done}
+                          for c in chosen["cases"]]}
+
+    @app.get("/api/annotations/{run_name}/{case_id}")
+    def annotation(run_name: str, case_id: str,
+                   annotator: str = Query(pattern=r"^[A-Za-z0-9_-]{1,40}$")) -> dict | None:
+        """This person's annotation of one answer, if any."""
+        path = annotations() / f"{annotator}.jsonl"
+        if not path.is_file():
+            return None
+        found = load_annotations(path)
+        found = found[(found["run"] == run_name) & (found["case_id"] == case_id)]
+        return _clean(found.iloc[0].to_dict()) if len(found) else None
+
+    @app.post("/api/annotations")
+    def annotate(note: Annotation) -> dict:
+        """Record a person's annotation (a later one for the same answer replaces it)."""
+        if note.verdict not in ANNOTATION_FIELDS["verdict"]:
+            raise HTTPException(422, f"verdict must be one of {ANNOTATION_FIELDS['verdict']}")
+        if note.evidence not in ANNOTATION_FIELDS["evidence"]:
+            raise HTTPException(422, f"evidence must be one of {ANNOTATION_FIELDS['evidence']}")
+        if {"run": note.run, "case_id": note.case_id} not in sample()["cases"]:
+            raise HTTPException(404, f"{note.run} / {note.case_id} is not in the sample")
+        record = {**note.model_dump(),
+                  "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+        with notes_lock, (annotations() / f"{note.annotator}.jsonl").open("a") as out:
+            out.write(json.dumps(record, ensure_ascii=False) + "\n")
+        return record
 
     def runner() -> LiveRunner:
         if live is None:

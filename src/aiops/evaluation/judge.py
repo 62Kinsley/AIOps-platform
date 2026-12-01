@@ -20,10 +20,23 @@ judged run, so judging resumes, runs cases in parallel and stops cleanly on a
 usage limit. Judgments live in ``runs/<run>/judgments/<judge>/``. This is
 evaluator-side code: it reads the labels.
 
+The rubric is fixed: :data:`JUDGE_PROMPT` and :data:`JUDGMENT_SCHEMA`, whose hash
+(:data:`JUDGE_VERSION`) is part of a judge's parameters, so judgments made with
+another rubric are never mixed with them.
+
+Each answer's evidence falls into one class (:func:`evidence_class`):
+hallucinated if a claim is contradicted by the tool outputs, insufficient if
+claims are only not found in them, supported if every claim is found.
+
 Perturbations check the judge itself. ``swap-data`` replaces the investigation
 (the calls and what the tools returned) with another case's, so the evidence
 describes data that isn't shown. ``tamper-numbers`` changes the numbers of the
-evidence. A judge worth trusting flags both.
+evidence. A judge worth trusting flags both. People check it too: a stratified
+sample of answers (:func:`annotation_sample`) is annotated with the same rubric
+in the dashboard, and :func:`human_agreement` compares the judge with them.
+
+A judge only reads: its session has no tool, and judgments are written apart
+from the predictions they judge, which they never change.
 """
 
 from __future__ import annotations
@@ -320,6 +333,8 @@ def load_judgments(run_dir: Path, judge: str) -> pd.DataFrame:
                      "mechanism": info.get("mechanism"),
                      "relies_on_prior": info.get("relies_on_prior"),
                      "claims": len(claims),
+                     "contradicted": sum(c.get("support") == "contradicted" for c in claims),
+                     "not_found": sum(c.get("support") == "not_found" for c in claims),
                      "unsupported": sum(c.get("support") != "supported" for c in claims),
                      "rationale": info.get("rationale"), "cost_usd": info.get("cost_usd")})
     return pd.DataFrame(rows)
@@ -337,11 +352,95 @@ def summarize_judgments(judgments: pd.DataFrame, selected: int) -> dict[str, Any
         "claims supported": (float(1 - ok["unsupported"].sum() / ok["claims"].sum())
                              if ok["claims"].sum() else float("nan")),
         "with unsupported": share(ok["unsupported"] > 0),
+        # hallucinated: a claim contradicted by the data; insufficient: claims only not found
+        "hallucinated": share(ok["contradicted"] > 0),
+        "insufficient": share((ok["contradicted"] == 0) & (ok["not_found"] > 0)),
+        "claims contradicted": (float(ok["contradicted"].sum() / ok["claims"].sum())
+                                if ok["claims"].sum() else float("nan")),
         "relies on prior": share(ok["relies_on_prior"] == True),  # noqa: E712
         # the judge's own reading of right and wrong, against the deterministic one
         "verdict agrees": (float(((ok["verdict"] == "wrong_answer") == ~right).mean())
                            if len(ok) else float("nan")),
         "$/judgment": float(ok["cost_usd"].mean()) if len(ok) else float("nan"),
+    }
+
+
+def evidence_class(contradicted: int, not_found: int) -> str:
+    """hallucinated (a claim the data contradicts), insufficient (claims the data doesn't
+    show, none contradicted) or supported (every claim found)."""
+    return "hallucinated" if contradicted else "insufficient" if not_found else "supported"
+
+
+# --------------------------------------------------------------------------- people check the judge
+
+ANNOTATIONS_DIR = "annotations"  # under the runs directory
+SAMPLE_FILE = "sample.json"
+ANNOTATION_FIELDS = {"verdict": VERDICTS, "evidence": ["supported", "insufficient", "hallucinated"]}
+
+
+def annotation_sample(judgments: dict[str, pd.DataFrame], n: int) -> list[dict]:
+    """About ``n`` judged answers for people to annotate: from each run in proportion to
+    its judged answers (at least one), spread over the judge's verdicts (each verdict a
+    run has, at least once), picked in a fixed pseudo-random order (a hash of run and
+    case), so the sample is reproducible."""
+    def key(run: str, case_id: str) -> str:
+        return hashlib.sha256(f"{run}/{case_id}".encode()).hexdigest()
+
+    sizes = {run: int(frame["error"].isna().sum()) for run, frame in judgments.items()}
+    total = sum(sizes.values()) or 1
+    sample = []
+    for run, frame in judgments.items():
+        per_run = max(1, round(n * sizes[run] / total))
+        ok = frame[frame["error"].isna()].copy()
+        ok["key"] = [key(run, c) for c in ok["case_id"]]
+        ok = ok.sort_values("key")
+        groups = {v: g for v, g in ok.groupby("verdict")}
+        quota = {v: max(1, round(per_run * len(g) / len(ok))) for v, g in groups.items()}
+        while sum(quota.values()) > per_run and max(quota.values()) > 1:  # trim the largest
+            quota[max(quota, key=quota.get)] -= 1
+        picked = pd.concat([g.head(quota[v]) for v, g in groups.items()])
+        sample += [{"run": run, "case_id": c} for c in picked.sort_values("key")["case_id"]]
+    return sample
+
+
+def load_annotations(path: Path) -> pd.DataFrame:
+    """One person's annotations (a JSON line each; a later line for the same answer wins)."""
+    records: dict[tuple[str, str], dict] = {}
+    for line in Path(path).read_text().splitlines():
+        if line.strip():
+            record = json.loads(line)
+            records[(record["run"], record["case_id"])] = record
+    return pd.DataFrame(list(records.values()),
+                        columns=["run", "case_id", "annotator", "verdict", "evidence", "notes"])
+
+
+def human_agreement(judged: pd.DataFrame, human: pd.DataFrame) -> dict[str, Any]:
+    """The judge against people, on the answers both labelled: ``judged`` has run, case_id,
+    verdict, contradicted and not_found; ``human`` has run, case_id, verdict and evidence."""
+    both = judged.rename(columns={"verdict": "verdict_judge"}).merge(
+        human.rename(columns={"verdict": "verdict_human", "evidence": "evidence_human"}),
+        on=["run", "case_id"])
+    if both.empty:
+        return {"answers": 0}
+    judge_evidence = [evidence_class(c, f) for c, f in zip(both["contradicted"], both["not_found"])]
+    sound = (both["verdict_judge"] == VERDICTS[0]).astype(str), \
+        (both["verdict_human"] == VERDICTS[0]).astype(str)
+    hallucinated = [e == "hallucinated" for e in judge_evidence], \
+        list(both["evidence_human"] == "hallucinated")
+    caught = sum(j and h for j, h in zip(*hallucinated))
+    return {
+        "answers": len(both),
+        "verdict agreement": float((both["verdict_judge"] == both["verdict_human"]).mean()),
+        "verdict kappa": cohen_kappa(both["verdict_judge"], both["verdict_human"]),
+        "sound agreement": float((sound[0] == sound[1]).mean()),
+        "sound kappa": cohen_kappa(*sound),
+        "evidence agreement": float((pd.Series(judge_evidence) == both["evidence_human"].values).mean()),
+        "evidence kappa": cohen_kappa(judge_evidence, both["evidence_human"]),
+        # of the answers people found hallucinated, how many the judge caught; and of those
+        # the judge called hallucinated, how many people agreed with
+        "hallucination recall": caught / sum(hallucinated[1]) if sum(hallucinated[1]) else float("nan"),
+        "hallucination precision": caught / sum(hallucinated[0]) if sum(hallucinated[0]) else float("nan"),
+        "pairs": both,
     }
 
 
