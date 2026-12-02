@@ -116,7 +116,9 @@ def summarize(logs: pd.DataFrame, lo: float, hi: float, *, limit: int = 15) -> d
     keys = ["service", "template"]
     table = frame.groupby(keys, observed=True).agg(
         before=("before_n", "sum"), after=("after_n", "sum"), error_like=("error", "any"))
-    table["first_after_s"] = frame[frame["after"]].groupby(keys, observed=True)["t"].min()
+    after_rows = frame[frame["after"]]  # none when every line is from before the alert
+    table["first_after_s"] = (after_rows.groupby(keys, observed=True)["t"].min()
+                              if not after_rows.empty else np.nan)
     # one example line per template: its first line after the alert, else its first line
     first = frame.sort_values("after", ascending=False, kind="stable").drop_duplicates(keys)
     table["sample"] = first.set_index(keys)["message"].str.slice(0, SAMPLE_CHARS)

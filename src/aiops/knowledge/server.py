@@ -26,6 +26,14 @@ runbook of the fault you suspect. Start with search_runbooks('triage-workflow') 
 proceed."""
 
 
+RANKING_NOTES = {
+    "vector": "(ranked by meaning: embeddings of the runbooks' sections, so paraphrased "
+              "symptoms match too)",
+    "hybrid": "(ranked by keywords and by meaning: BM25 and embeddings of the runbooks' "
+              "sections, fused)",
+}
+
+
 def create_server(knowledge: KnowledgeBase | None = None) -> MCPServer:
     knowledge = knowledge or KnowledgeBase()
     server = MCPServer("aiops-knowledge", instructions=INSTRUCTIONS, version=package_version())
@@ -61,6 +69,10 @@ def create_server(knowledge: KnowledgeBase | None = None) -> MCPServer:
         full text (BM25 ranking)."""
         return call(knowledge.search_runbooks, query=query, top_k=top_k)
 
+    if knowledge.ranking != "bm25":  # the description names the ranking the server uses
+        search_runbooks.__doc__ = search_runbooks.__doc__.replace(
+            "(BM25 ranking)", RANKING_NOTES[knowledge.ranking])
+
     for tool in (get_service_topology, search_runbooks):
         register(server, tool)
     return server
@@ -70,8 +82,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="aiops-knowledge-server", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     add_transport_args(parser, default_port=8002)
+    parser.add_argument("--ranking", choices=["bm25", "vector", "hybrid"], default="bm25",
+                        help="how search_runbooks ranks the runbooks: keywords (BM25, the "
+                             "default), embeddings in ChromaDB (vector), or both (hybrid)")
     args = parser.parse_args(argv)
-    serve(create_server(), args)
+    knowledge = KnowledgeBase(ranking=args.ranking)
+    if knowledge.vectors is not None:
+        knowledge.vectors.search("warm up")  # load the model now, not on the first call
+    serve(create_server(knowledge), args)
     return 0
 
 

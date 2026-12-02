@@ -300,3 +300,19 @@ def test_to_json_is_compact_and_finite():
     assert json.loads(text) == {"a": 1.235, "b": None, "c": 3, "d": [2], "e": None, "f": True,
                                 "g": 123500}
     assert " " not in text
+
+
+def test_a_log_summary_of_lines_from_before_the_alert_only():
+    """A service that stopped logging at the alert (it crashed, say): every line is from
+    before it, and the summary still works."""
+    from aiops.monitoring.logs import summarize
+
+    messages = [f"INFO served request {i}" for i in range(20)]
+    logs = pd.DataFrame({"t": np.arange(-200.0, 0.0, 10.0), "service": "ts-contacts-service",
+                         "message": messages})
+    logs["service"] = logs["service"].astype("category")
+    logs = logs.assign(template=templates(logs["message"]), error=error_like(logs["message"]))
+    out = summarize(logs, -300.0, 300.0)
+    assert out["lines"] == {"before_alert": 20, "after_alert": 0}
+    assert out["services"][0]["after"] == 0 and out["templates_increased"] == []
+    assert out["templates_decreased"][0]["before"] == 20

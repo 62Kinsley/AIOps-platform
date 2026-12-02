@@ -273,3 +273,15 @@ def test_the_judge_against_people():
     # the judge called b and e hallucinated; people found only b hallucinated
     assert result["hallucination recall"] == 1.0 and result["hallucination precision"] == 0.5
     assert human_agreement(judged, human.assign(run="other"))["answers"] == 0
+
+
+def test_judgments_before_the_first_one(tmp_path):
+    """A judge stopped by a usage limit before its first judgment leaves an empty file."""
+    from aiops.evaluation.judge import load_judgments, summarize_judgments
+
+    out = tmp_path / "run" / "judgments" / "judge-x"
+    out.mkdir(parents=True)
+    (out / "predictions.jsonl").write_text("")
+    judgments = load_judgments(tmp_path / "run", "judge-x")
+    assert judgments.empty and "case_id" in judgments.columns
+    assert summarize_judgments(judgments[judgments["case_id"].isin({"a"})], 5)["judged"] == 0

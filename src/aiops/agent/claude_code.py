@@ -116,7 +116,8 @@ class ClaudeCodeAgent:
                  effort: str | None = "medium", max_tool_calls: int = 20,
                  timeout_s: float = 900.0, common_metrics_only: bool = False,
                  without: Iterable[str] = (), prompt_template: str | None = None,
-                 code: AgentCode | None = None, claude_bin: str | None = None):
+                 code: AgentCode | None = None, claude_bin: str | None = None,
+                 runbook_ranking: str = "bm25"):
         self.layout = layout or DataLayout.default()
         # the agent version (prompt and tools), and another system prompt if one is given
         self.code = code or current()
@@ -139,16 +140,27 @@ class ClaudeCodeAgent:
                              f"{', '.join(FULL_NAMES)}")
         self.removed = sorted(FULL_NAMES[tool] for tool in self.without)
         self.tools = TOOLS - set(self.removed)  # what the session must have
+        # how search_runbooks ranks: bm25, or vector / hybrid (ChromaDB, aiops.knowledge.vectors)
+        self.runbook_ranking = runbook_ranking
+        if runbook_ranking not in ("bm25", "vector", "hybrid"):
+            raise ValueError(f"runbook ranking must be bm25, vector or hybrid, not "
+                             f"{runbook_ranking!r}")
+        if runbook_ranking != "bm25" and not (self.code.src / "aiops" / "knowledge"
+                                              / "vectors.py").is_file():
+            raise ValueError("this agent version's Knowledge server ranks runbooks by BM25 only")
         self.claude_bin = claude_bin or find_claude()
         # where to keep each session's stream-json transcript, e.g. <run dir>/transcripts
         self.transcript_dir: Path | None = None
         self.name = (f"agent-{model.removeprefix('claude-')}" + (f"-{effort}" if effort else "")
+                     + (f"-{runbook_ranking}" if runbook_ranking != "bm25" else "")
                      + (f"-without-{'-'.join(self.without)}" if self.without else ""))
         self.params = {"backend": "claude-code", "model": model, "effort": effort,
                        "max_tool_calls": max_tool_calls, "common_metrics_only": common_metrics_only,
                        "prompt": self.prompt_version, "tools": tools_version(self.code.src)}
         if self.without:  # absent otherwise, so that runs of all seven tools still resume
             self.params["without"] = self.without
+        if runbook_ranking != "bm25":  # likewise
+            self.params["runbook_ranking"] = runbook_ranking
 
     def rank(self, case: BlindCase, on_line: Callable[[str], None] | None = None) -> Prediction:
         """Investigate one case. ``on_line`` gets each line of the session's stream-json
@@ -205,8 +217,11 @@ class ClaudeCodeAgent:
             budget = [BUDGET, "--max-calls", str(self.max_tool_calls), "--counter", str(counter)]
             return {"command": sys.executable, "args": [*budget, *args], "env": env}
 
+        knowledge = ["aiops.knowledge.server"]
+        if self.runbook_ranking != "bm25":
+            knowledge += ["--ranking", self.runbook_ranking]
         return {"mcpServers": {"aiops-monitoring": server(monitoring),
-                               "aiops-knowledge": server(["aiops.knowledge.server"])}}
+                               "aiops-knowledge": server(knowledge)}}
 
     def command(self, case: BlindCase, config: Path) -> list[str]:
         cmd = [self.claude_bin, "-p", self.code.prompt.task(case),
@@ -301,6 +316,65 @@ class ClaudeCodeAgent:
             "claude_code": init.get("claude_code_version"),
         }
         return Prediction(services=services, indicators=indicators, info=info)
+
+
+def tool_free_command(claude_bin: str, model: str, effort: str | None, system: str,
+                      schema: dict) -> list[str]:
+    """A ``claude -p`` session that only reads its input (stdin) and answers in ``schema``:
+    no tools, no MCP servers. The judge and the fixed pipeline use it."""
+    cmd = [claude_bin, "-p", "--model", model, "--system-prompt", system,
+           "--json-schema", json.dumps(schema), "--tools", "", "--restricted",
+           "--strict-mcp-config", "--permission-mode", "dontAsk",
+           "--no-session-persistence", "--output-format", "stream-json", "--verbose"]
+    if effort:
+        cmd += ["--effort", effort]
+    return cmd
+
+
+def parse_tool_free(stdout: str, *, stderr: str = "", model: str, who: str,
+                    error: type[Exception] = AgentError) -> tuple[dict | None, dict]:
+    """The answer and the cost of a :func:`tool_free_command` session, from its stream-json
+    transcript, after checking that it ran ``model`` with no tools and called none. ``who``
+    names the session in errors ("the judge"); a usage limit raises :class:`UsageLimit`."""
+    init, result, calls = None, None, []
+    for line in stdout.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if message.get("type") == "system" and message.get("subtype") == "init":
+            init = message
+        elif message.get("type") == "assistant":
+            calls += [b.get("name") for b in (message.get("message") or {}).get("content") or []
+                      if isinstance(b, dict) and b.get("type") == "tool_use"]
+        elif message.get("type") == "result":
+            result = message
+    failed = result is None or result.get("is_error") or result.get("subtype") != "success"
+    report = f"{(result or {}).get('result') or ''} {stderr.strip()[-300:]}".strip()
+    if failed and LIMIT_MESSAGE.search(report):
+        raise UsageLimit(report[:300])
+    if init is None:
+        raise error(f"{who}'s session did not start: " + (stderr.strip()[-300:] or "no output"))
+    tools = set(init.get("tools") or []) - {ANSWER_TOOL}
+    if tools or init.get("mcp_servers"):
+        raise error(f"{who}'s session had tools: {sorted(tools)}")
+    if init.get("model") != model:
+        raise error(f"{who}'s session ran {init.get('model')}, not {model}")
+    if set(calls) - {ANSWER_TOOL}:
+        raise error(f"{who} called tools: {sorted(set(calls) - {ANSWER_TOOL})}")
+    if failed:
+        raise error(f"{(result or {}).get('subtype')}: {report[:300]}")
+    answer = result.get("structured_output") or _json_object(result.get("result") or "")
+    usage = result.get("usage") or {}
+    return answer, {"cost_usd": result.get("total_cost_usd"),
+                    "duration_s": round((result.get("duration_ms") or 0) / 1000, 1),
+                    "tokens": {k: usage.get(k) for k in (
+                        "input_tokens", "output_tokens", "cache_read_input_tokens",
+                        "cache_creation_input_tokens")},
+                    "claude_code": init.get("claude_code_version"),
+                    "result": result.get("result")}
 
 
 def _child_env() -> dict[str, str]:

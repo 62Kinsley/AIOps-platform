@@ -26,10 +26,11 @@ from pathlib import Path
 import pandas as pd
 
 from aiops.agent.claude_code import DEFAULT_MODEL, FULL_NAMES, ClaudeCodeAgent
+from aiops.agent.pipeline import FixedPipeline
 from aiops.data.catalog import DATASETS, DataLayout, normalize_dataset
 from aiops.data.dataset import MANIFEST_FILE
-from aiops.evaluation.baselines import AnomalyRanking
-from aiops.evaluation.compare import SCORE_COLUMNS, case_costs, compare
+from aiops.evaluation.baselines import AnomalyRanking, TraceLatencyRanking
+from aiops.evaluation.compare import CI_METRICS, SCORE_COLUMNS, bootstrap, case_costs, compare
 from aiops.evaluation.runner import (PREDICTIONS_FILE, RUN_FILE, Method, StopRun,
                                      load_predictions, run_method)
 from aiops.evaluation.scoring import (FAULT_ACC, JOINT_ACC, NOT_RUN, SCORES_FILE, SPLITS,
@@ -39,9 +40,17 @@ from aiops.evaluation.scoring import (FAULT_ACC, JOINT_ACC, NOT_RUN, SCORES_FILE
 METHODS: dict[str, Callable[[DataLayout, argparse.Namespace], Method]] = {
     "anomaly": lambda layout, args: AnomalyRanking(layout),
     "anomaly-common": lambda layout, args: AnomalyRanking(layout, common_metrics_only=True),
+    "cpu": lambda layout, args: AnomalyRanking(layout, kinds=("cpu",)),
+    "trace-latency": lambda layout, args: TraceLatencyRanking(layout),
     "agent": lambda layout, args: _agent(layout, args),
+    "pipeline": lambda layout, args: FixedPipeline(
+        layout, model=args.model, effort=args.effort,
+        timeout_s=getattr(args, "timeout", None) or 900.0),
 }
-AGENT_ONLY = ("without", "prompt", "agent_version", "timeout", "max_tool_calls")
+AGENT_ONLY = ("without", "prompt", "agent_version", "timeout", "max_tool_calls",
+              "runbook_ranking")
+# the agent options that other methods take too
+SHARED_OPTIONS = {"pipeline": ("timeout",)}
 EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 STOPPED = 3  # exit status of a run that stopped early (e.g. on a usage limit)
 SUMMARY_COLUMNS = ["cases", "AC@1", "AC@3", "AC@5", "Avg@5", "MRR", "fine Avg@5", FAULT_ACC,
@@ -71,9 +80,10 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--name", help="run name (default: the method name)")
     run.add_argument("--fresh", action="store_true", help="discard the run's earlier predictions")
     run.add_argument("--jobs", type=int, default=1, help="cases to run at once (default: 1)")
-    run.add_argument("--model", default=DEFAULT_MODEL, help="agent: model (default: %(default)s)")
+    run.add_argument("--model", default=DEFAULT_MODEL,
+                     help="agent and pipeline: model (default: %(default)s)")
     run.add_argument("--effort", default="medium", choices=EFFORTS,
-                     help="agent: effort level (default: %(default)s)")
+                     help="agent and pipeline: effort level (default: %(default)s)")
     run.add_argument("--without", nargs="+", metavar="TOOL", choices=list(FULL_NAMES),
                      help="agent: tools to take away, for an ablation (default: none)")
     run.add_argument("--prompt", type=Path, metavar="FILE",
@@ -83,7 +93,10 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--max-tool-calls", type=int, metavar="N",
                      help="agent: tool calls per case, enforced (default: 20)")
     run.add_argument("--timeout", type=float, metavar="SECONDS",
-                     help="agent: time limit per case (default: 900)")
+                     help="agent and pipeline: time limit per case (default: 900)")
+    run.add_argument("--runbook-ranking", choices=["bm25", "vector", "hybrid"],
+                     help="agent: how search_runbooks ranks the runbooks: keywords (bm25, the "
+                          "default), embeddings in ChromaDB (vector), or both (hybrid)")
     run.add_argument("--retries", type=int, default=0, metavar="N",
                      help="run failed cases again, up to N more times (default: 0)")
 
@@ -117,18 +130,28 @@ def main(argv: list[str] | None = None) -> int:
                        help="compare the judge with a person's annotations "
                             "(runs/annotations/ANNOTATOR.jsonl), and stop")
 
+    runbooks = sub.add_parser("runbooks", help="replay a run's runbook searches with each "
+                                               "ranking: is the fault's runbook found?")
+    runbooks.add_argument("runs", nargs="+", metavar="RUN", help="agent runs")
+    _selection_args(runbooks)
+
     compare = sub.add_parser("compare", help="score runs side by side on the cases they all have")
-    compare.add_argument("runs", nargs="+", metavar="RUN", help="run names, e.g. anomaly")
+    compare.add_argument("runs", nargs="+", metavar="RUN",
+                         help="run names, e.g. anomaly; A+B joins two runs, B's cases replacing "
+                              "A's; A,B,C are repeats of one configuration")
     _selection_args(compare)
     compare.add_argument("--per-dataset", action="store_true",
                          help="also show AC@1, fine Avg@5 and fault acc per dataset")
+    compare.add_argument("--ci", action="store_true",
+                         help="also show 95%% bootstrap intervals, and each run's difference from "
+                              "the first run")
 
     args = parser.parse_args(argv)
     layout = DataLayout(args.data_dir) if args.data_dir else DataLayout.default()
     runs_dir = args.runs_dir or layout.root / "runs"
     try:
         return {"run": _run, "score": _score, "compare": _compare, "batch": _batch,
-                "judge": _judge}[args.command](args, layout, runs_dir)
+                "judge": _judge, "runbooks": _runbooks}[args.command](args, layout, runs_dir)
     except (FileNotFoundError, KeyError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
@@ -141,6 +164,8 @@ def _selection_args(parser: argparse.ArgumentParser) -> None:
                         help="dev: one case per (root cause, fault) to tune on; test: the rest")
     parser.add_argument("--per-group", type=int, metavar="N",
                         help="at most N cases per (root-cause service, fault), in id order")
+    parser.add_argument("--per-fault", type=int, metavar="N",
+                        help="then at most N cases per fault of each dataset, in id order")
     parser.add_argument("--limit", type=int, metavar="N",
                         help="at most N cases per dataset, in id order")
     parser.add_argument("--case", nargs="+", metavar="ID",
@@ -155,10 +180,12 @@ def _selection_args(parser: argparse.ArgumentParser) -> None:
 def _selected(args, layout: DataLayout, datasets: list[str]) -> dict[str, list[str]]:
     """The case ids that the selection options pick, per dataset."""
     if getattr(args, "case", None):
-        if args.dataset or args.per_group or args.limit:
-            raise ValueError("--case names the cases: leave out -d, --per-group and --limit")
+        if args.dataset or args.per_group or args.limit or getattr(args, "per_fault", None):
+            raise ValueError("--case names the cases: leave out -d, --per-group, --per-fault "
+                             "and --limit")
         return resolve_cases(layout, args.case, args.split)
-    return {d: select_cases(layout, d, args.split, args.limit, args.per_group) for d in datasets}
+    return {d: select_cases(layout, d, args.split, args.limit, args.per_group,
+                            getattr(args, "per_fault", None)) for d in datasets}
 
 
 def _agent(layout: DataLayout, args) -> ClaudeCodeAgent:
@@ -172,7 +199,8 @@ def _agent(layout: DataLayout, args) -> ClaudeCodeAgent:
         layout, model=args.model, effort=args.effort, without=args.without or (),
         prompt_template=Path(prompt).read_text() if prompt else None, code=code,
         max_tool_calls=getattr(args, "max_tool_calls", None) or 20,
-        timeout_s=getattr(args, "timeout", None) or 900.0)
+        timeout_s=getattr(args, "timeout", None) or 900.0,
+        runbook_ranking=getattr(args, "runbook_ranking", None) or "bm25")
 
 
 def _run(args, layout: DataLayout, runs_dir: Path) -> int:
@@ -183,7 +211,8 @@ def run_selection(args, layout: DataLayout, runs_dir: Path) -> tuple[int, str | 
     """``aiops-eval run``: returns the exit status, and why the run stopped early (the
     usage-limit message, say) or None when it ran to the end."""
     if args.method != "agent":
-        given = [f"--{k.replace('_', '-')}" for k in AGENT_ONLY if getattr(args, k, None)]
+        given = [f"--{k.replace('_', '-')}" for k in AGENT_ONLY if getattr(args, k, None)
+                 and k not in SHARED_OPTIONS.get(args.method, ())]
         if given:
             raise ValueError(f"{', '.join(given)} applies to the agent only")
     cases = _selected(args, layout, _datasets(args.dataset, layout))
@@ -292,11 +321,12 @@ def _batch_preview(specs, names: list[str], layout: DataLayout, runs_dir: Path) 
     for spec, name in zip(specs, names):
         row = _batch_row(spec, layout, runs_dir)
         todo = row["selected"] - row["done"]
-        per_case = _cost_per_case(spec, runs_dir) if spec.method == "agent" else 0.0
+        per_case = _cost_per_case(spec, runs_dir) if spec.method in LLM_METHODS else 0.0
         estimate = todo * per_case if per_case == per_case else math.nan
         total += 0.0 if estimate != estimate else estimate
         rows.append({"run": name, "method": spec.method,
-                     "model": spec.model.removeprefix("claude-") if spec.method == "agent" else "",
+                     "model": spec.model.removeprefix("claude-") if spec.method in LLM_METHODS
+                     else "",
                      "selected": row["selected"], "done": row["done"], "to run": todo,
                      "$ estimate": estimate})
     print(_table(pd.DataFrame(rows), ["run", "method", "model"],
@@ -306,12 +336,17 @@ def _batch_preview(specs, names: list[str], layout: DataLayout, runs_dir: Path) 
     return 0
 
 
+LLM_METHODS = ("agent", "pipeline")
+
+
 def _cost_per_case(spec, runs_dir: Path) -> float:
-    """The mean cost per case of earlier runs of the same model and effort, NaN if none."""
+    """The mean cost per case of earlier runs of the same method, model and effort, NaN if
+    none."""
     costs = []
     for meta_path in runs_dir.glob(f"*/{RUN_FILE}"):
         params = json.loads(meta_path.read_text()).get("params", {})
-        if params.get("model") == spec.model and params.get("effort") == spec.effort:
+        if (params.get("model") == spec.model and params.get("effort") == spec.effort
+                and ("pipeline" in params) == (spec.method == "pipeline")):
             predictions = load_predictions(meta_path.parent)
             costs += [c for c in case_costs(predictions)["cost_usd"] if c == c]
     return sum(costs) / len(costs) if costs else math.nan
@@ -439,6 +474,33 @@ def _judge(args, layout: DataLayout, runs_dir: Path) -> int:
     return status
 
 
+def _runbooks(args, layout: DataLayout, runs_dir: Path) -> int:
+    """Each run's search_runbooks queries, ranked again by bm25, vector and hybrid."""
+    from aiops.evaluation.retrieval import is_lookup, replay, run_queries, summarize_replay
+
+    for name in args.runs:
+        run_dir = runs_dir / name
+        chosen = _selected(args, layout, _run_datasets(args.dataset, [load_predictions(run_dir)]))
+        queries = run_queries(run_dir, [c for ids in chosen.values() for c in ids])
+        lookups = int(is_lookup(queries["query"]).sum())
+        print(f"{name}: {len(queries)} searches in {queries['case_id'].nunique()} cases; "
+              f"{lookups} of them name a runbook id and are left out")
+        replayed = replay(queries, layout)
+        if replayed.empty:
+            continue
+        print(_table(summarize_replay(replayed), ["ranking"],
+                     ["queries", "cases", "hit@1", "hit@3", "MRR"]))
+        if args.by_fault:
+            hits = (replayed.assign(hit=replayed["rank"] == 1)
+                    .pivot_table(index="ranking", columns="fault_type", values="hit",
+                                 aggfunc="mean").reset_index())
+            faults = [c for c in hits.columns if c != "ranking"]
+            print("hit@1 per fault type")
+            print(_table(hits, ["ranking"], faults))
+        print()
+    return 0
+
+
 def _score(args, layout: DataLayout, runs_dir: Path) -> int:
     run_dir = runs_dir / args.run
     predictions = load_predictions(run_dir)
@@ -449,8 +511,11 @@ def _score(args, layout: DataLayout, runs_dir: Path) -> int:
 
 
 def _compare(args, layout: DataLayout, runs_dir: Path) -> int:
-    """Score several runs on the selected cases that every one of them has predicted."""
-    runs = {name: load_predictions(runs_dir / name) for name in dict.fromkeys(args.runs)}
+    """Score several runs on the selected cases that every one of them has predicted. A run
+    given as ``A,B,C`` is one configuration run three times: each is scored, and the repeats
+    table shows the mean and range of each score over them."""
+    groups = {spec: spec.split(",") for spec in dict.fromkeys(args.runs)}
+    runs = {name: load_run(runs_dir, name) for parts in groups.values() for name in parts}
     chosen = _selected(args, layout, _run_datasets(args.dataset, list(runs.values())))
     wanted = {case_id for ids in chosen.values() for case_id in ids}
     common = wanted.intersection(*(set(p["case_id"]) for p in runs.values()))
@@ -458,7 +523,8 @@ def _compare(args, layout: DataLayout, runs_dir: Path) -> int:
         print("no selected case is in every run")
         return 1
     picked = [f"{args.split} split"] + [f"at most {n} {what}" for n, what in (
-        (args.per_group, "per root cause and fault"), (args.limit, "per dataset")) if n]
+        (args.per_group, "per root cause and fault"), (args.per_fault, "per fault"),
+        (args.limit, "per dataset")) if n]
     print(f"{len(common)} cases ({', '.join(picked)})"
           + (f", the {len(common)} of {len(wanted)} selected that every run has"
              if len(common) < len(wanted) else ""))
@@ -471,6 +537,16 @@ def _compare(args, layout: DataLayout, runs_dir: Path) -> int:
     result = compare(scored)
     summary = pd.DataFrame(result["summary"]).rename(columns=COMPARE_NAMES)
     print(_table(summary, ["run"], COMPARE_COLUMNS))
+    repeated = {spec: parts for spec, parts in groups.items() if len(parts) > 1}
+    if repeated:
+        print("\nacross repeats: mean [lowest, highest] of each run's score")
+        rows = summary.set_index("run")
+        table = pd.DataFrame([{"run": parts[0], "runs": len(parts), **{
+            m: _spread(rows.loc[parts, m]) for m in SCORE_COLUMNS + ["s/case", "$/case"]}}
+            for parts in repeated.values()])
+        print(_table(table, ["run", "runs"] + SCORE_COLUMNS + ["s/case", "$/case"], []))
+    if args.ci:
+        _print_ci(bootstrap(scored))
     if args.per_dataset:
         for metric, rows in result["per_dataset"].items():
             print(f"\n{metric} per dataset")
@@ -481,6 +557,40 @@ def _compare(args, layout: DataLayout, runs_dir: Path) -> int:
             print(f"\n{metric} per fault type (cases), all datasets pooled")
             print(_table(pd.DataFrame(rows).rename(columns=labels), ["run"], list(labels.values())))
     return 0
+
+
+def _spread(values: pd.Series) -> str:
+    values = values.astype(float)
+    if values.isna().all():
+        return "-"
+    return f"{values.mean():.2f} [{values.min():.2f}, {values.max():.2f}]"
+
+
+def load_run(runs_dir: Path, name: str) -> pd.DataFrame:
+    """A run's predictions; ``A+B`` joins runs, a later run's cases replacing an earlier's
+    (``agent-opus-5-5-medium-v3+agent-opus-5-5-medium-v4``: v4's RE3 cases over v3's)."""
+    parts = [load_predictions(runs_dir / part) for part in name.split("+")]
+    joined = pd.concat(parts, ignore_index=True) if len(parts) > 1 else parts[0]
+    return joined.drop_duplicates("case_id", keep="last").reset_index(drop=True)
+
+
+def _print_ci(rows: list[dict]) -> None:
+    """The bootstrap table: score [interval], then the difference from the first run."""
+    def cell(row: dict, key: str) -> str:
+        value = row.get(key, math.nan)
+        if value != value:
+            return "-"
+        return f"{value:+.2f} [{row[key + ' lo']:+.2f}, {row[key + ' hi']:+.2f}]" \
+            if key.endswith("diff") else f"{value:.2f} [{row[key + ' lo']:.2f}, {row[key + ' hi']:.2f}]"
+
+    print("\n95% bootstrap intervals (cases resampled within each dataset; 2000 samples)")
+    frame = pd.DataFrame([{"run": r["run"], **{m: cell(r, m) for m in CI_METRICS}} for r in rows])
+    print(_table(frame, ["run"] + list(CI_METRICS), []))
+    if len(rows) > 1:
+        print(f"\ndifference from {rows[0]['run']}, paired (same resampled cases)")
+        frame = pd.DataFrame([{"run": r["run"], **{m: cell(r, f"{m} diff") for m in CI_METRICS}}
+                              for r in rows[1:]])
+        print(_table(frame, ["run"] + list(CI_METRICS), []))
 
 
 def _report(predictions: pd.DataFrame, layout: DataLayout, run_dir: Path, args,
