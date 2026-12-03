@@ -28,6 +28,9 @@ dashboard = [
 rag = [
     "chromadb>=1.5,<2",
 ]
+mlops = [
+    "mlflow>=3,<4",
+]
 
 [dependency-groups]
 dev = [
