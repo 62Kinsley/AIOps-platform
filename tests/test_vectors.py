@@ -38,7 +38,7 @@ def test_runbooks_are_cut_into_their_sections(index):
     parts = chunks(runbook)
     assert parts[0].section == "summary" and runbook.summary in parts[0].text
     assert [p.section for p in parts[1:]] == ["Symptoms", "Confirm", "Distinguish from",
-                                              "Typical causes"]
+                                              "Typical causes", "Remediation"]
     assert all(p.text.startswith(runbook.title) for p in parts)
     every = [c.id for r in index.runbooks for c in chunks(r)]
     assert len(every) == len(set(every)) and len(every) >= 4 * len(index.runbooks)

@@ -301,3 +301,27 @@ def test_people_annotate_a_sample_of_answers(incident_layout, database, loaded, 
                         ({"annotator": "a b"}, 422), ({"case_id": "RE2-OB-00000000"}, 404)]:
         assert client.post("/api/annotations", json={**note, **bad}).status_code == status
     assert TestClient(create_app(database)).get("/api/annotations").status_code == 503
+
+
+def test_reports_are_loaded_and_shown_with_the_session(incident_layout, database, loaded,
+                                                       planted_case_id):
+    from tests.test_reports import REPORT
+
+    base, runs = loaded
+    out = runs / "agent-opus-5-5-medium" / "reports" / "report-sonnet-5-5-medium"
+    (out / "grades" / "grader-sonnet-5-5-medium").mkdir(parents=True, exist_ok=True)
+    (out / "run.json").write_text(json.dumps({"method": "report", "params": {}}))
+    (out / "predictions.jsonl").write_text(json.dumps({
+        "case_id": planted_case_id, "dataset": "RE2-OB", "services": [], "indicators": [],
+        "seconds": 1.0, "error": None, "info": {"report": REPORT, "cost_usd": 0.1}}) + "\n")
+    # grades hold the truth's verdict: they stay out of the dashboard
+    (out / "grades" / "grader-sonnet-5-5-medium" / "predictions.jsonl").write_text(json.dumps({
+        "case_id": planted_case_id, "dataset": "RE2-OB", "services": [], "indicators": [],
+        "seconds": 1.0, "error": None, "info": {"remediation_fit": "fits"}}) + "\n")
+    assert dashboard_cli.main(["--database-url", database] + base
+                              + ["ingest", "agent-opus-5-5-medium"]) == 0
+    client = TestClient(create_app(database))
+    session = client.get(f"/api/cases/{planted_case_id}/runs/agent-opus-5-5-medium").json()
+    assert [r["reporter"] for r in session["reports"]] == ["report-sonnet-5-5-medium"]
+    assert session["reports"][0]["report"]["remediation"][0]["action"] == "Scale out cartservice"
+    assert "remediation_fit" not in json.dumps(session)

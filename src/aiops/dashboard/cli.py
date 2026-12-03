@@ -57,7 +57,8 @@ def _ingest(args, layout: DataLayout) -> int:
         loaded = ingest(conn, layout, runs_dir, args.runs or None,
                         progress=lambda r: print(f"  {r['run']}: {r['cases']} cases, "
                                                  f"{r['steps']} steps, {r['judgments']} "
-                                                 "judgments", flush=True))
+                                                 f"judgments, {r['reports']} reports",
+                                                 flush=True))
     print(f"{loaded[0]['cases']} cases and {len(loaded) - 1} runs -> "
           f"{database_url(args.database_url)}")
     return 0

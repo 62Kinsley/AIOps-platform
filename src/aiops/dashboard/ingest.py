@@ -105,8 +105,12 @@ def ingest_run(conn: psycopg.Connection, layout: DataLayout, run_dir: Path) -> d
         judgments = _judgments(run_dir, {row[1] for row in rows})
         cur.executemany(f"INSERT INTO judgments ({', '.join(JUDGMENT_COLUMNS)}) "
                         f"VALUES ({', '.join(['%s'] * len(JUDGMENT_COLUMNS))})", judgments)
+        reports = _reports(run_dir, {row[1] for row in rows})
+        cur.executemany("INSERT INTO reports (run, case_id, reporter, report, cost_usd) "
+                        "VALUES (%s, %s, %s, %s, %s)", reports)
     conn.commit()
-    return {"run": name, "cases": len(rows), "steps": len(steps), "judgments": len(judgments)}
+    return {"run": name, "cases": len(rows), "steps": len(steps), "judgments": len(judgments),
+            "reports": len(reports)}
 
 
 def _judgments(run_dir: Path, cases: set[str]) -> list[tuple]:
@@ -123,6 +127,18 @@ def _judgments(run_dir: Path, cases: set[str]) -> list[tuple]:
                          info.get("relies_on_prior"), Jsonb(info.get("claims") or []),
                          info.get("rationale"), _value(record["error"]),
                          _value(info.get("cost_usd"))))
+    return rows
+
+
+def _reports(run_dir: Path, cases: set[str]) -> list[tuple]:
+    """Every reporter's incident reports of the run's cases (``runs/<run>/reports/<reporter>/``)."""
+    rows = []
+    for path in sorted((run_dir / "reports").glob(f"*/{PREDICTIONS_FILE}")):
+        for record in load_predictions(path.parent).to_dict("records"):
+            info = record["info"] if isinstance(record["info"], dict) else {}
+            if record["case_id"] in cases and _value(record["error"]) is None and "report" in info:
+                rows.append((run_dir.name, record["case_id"], path.parent.name,
+                             Jsonb(info["report"]), _value(info.get("cost_usd"))))
     return rows
 
 
@@ -143,7 +159,8 @@ def ingest(conn: psycopg.Connection, layout: DataLayout, runs_dir: Path,
            progress: Callable[[dict], None] | None = None) -> list[dict]:
     """Create the tables if needed, then load every case and the runs."""
     create_schema(conn)
-    loaded = [{"run": "(cases)", "cases": ingest_cases(conn, layout), "steps": 0, "judgments": 0}]
+    loaded = [{"run": "(cases)", "cases": ingest_cases(conn, layout), "steps": 0, "judgments": 0,
+               "reports": 0}]
     for run_dir in run_dirs(runs_dir, names):
         loaded.append(ingest_run(conn, layout, run_dir))
         if progress:

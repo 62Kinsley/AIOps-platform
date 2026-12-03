@@ -91,6 +91,17 @@ CREATE TABLE IF NOT EXISTS judgments (
     PRIMARY KEY (run, case_id, judge),
     FOREIGN KEY (run, case_id) REFERENCES predictions (run, case_id) ON DELETE CASCADE
 );
+
+-- Incident reports (aiops-eval report): written from the investigation, without the truth
+CREATE TABLE IF NOT EXISTS reports (
+    run      text NOT NULL,
+    case_id  text NOT NULL,
+    reporter text NOT NULL,
+    report   jsonb NOT NULL,
+    cost_usd double precision,
+    PRIMARY KEY (run, case_id, reporter),
+    FOREIGN KEY (run, case_id) REFERENCES predictions (run, case_id) ON DELETE CASCADE
+);
 """
 
 

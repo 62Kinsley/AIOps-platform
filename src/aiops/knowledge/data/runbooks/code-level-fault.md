@@ -46,3 +46,15 @@ summary: A bug in one service's code makes it throw errors or behave differently
 
 A faulty deployment or configuration, an unhandled exception path, wrong parameters or return
 values, a missing call or check, an incompatible change between two services.
+
+## Remediation
+
+1. **Contain.** Roll back the service to its last good version, or switch off the feature
+   flag behind the failing code path. This is usually faster than a fix.
+2. **Find the cause.** Take the new exception or error message and its first occurrence from
+   the logs, and match it to the change deployed just before (a new release, a configuration
+   or schema change). The stack trace names the code path.
+3. **Fix.** Fix the code or the configuration, add a test that reproduces the failure, and
+   deploy again with a canary.
+4. **Verify.** The new exception stops appearing in the logs, and the error rate of the service
+   and its callers returns to its baseline.

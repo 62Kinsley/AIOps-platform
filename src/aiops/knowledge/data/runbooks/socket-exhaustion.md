@@ -41,3 +41,17 @@ summary: One service holds far more sockets than usual; new connections to or fr
 
 A connection leak (connections opened and never closed), a missing connection pool, keepalive
 misconfiguration, a file-descriptor limit set too low, an injected socket stress.
+
+## Remediation
+
+1. **Contain.** Restart the affected replicas to release the leaked connections or file
+   descriptors, and raise the open-file limit or the connection pool size for now if the
+   service is at its limit.
+2. **Find the cause.** List the service's sockets by state and by peer: a pile of `ESTABLISHED`
+   or `CLOSE_WAIT` connections to one peer points to a connection leak or a missing pool;
+   `TIME_WAIT` storms point to connections opened per request.
+3. **Fix.** Close connections on every path (including errors), use a bounded connection pool
+   with keepalive, and set the file-descriptor limit to fit the workload. Roll back the change
+   if the leak came with a deploy.
+4. **Verify.** The open-socket count stays near its baseline under load, and the "too many open
+   files" or "connection refused" errors stop.

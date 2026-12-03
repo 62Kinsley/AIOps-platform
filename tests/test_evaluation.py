@@ -295,7 +295,8 @@ def test_a_record_cut_short_by_an_interrupt_is_rerun(incident_layout, tmp_path):
 
 
 def test_the_method_side_never_loads_labels():
-    code = ("import sys, aiops.evaluation.runner, aiops.evaluation.baselines; "
+    code = ("import sys, aiops.evaluation.runner, aiops.evaluation.baselines, "
+            "aiops.agent.pipeline, aiops.agent.report; "
             "print([m for m in ('aiops.data.ground_truth', 'aiops.data.blind') if m in sys.modules])")
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
                             env={**os.environ, "PYTHONPATH": str(SRC)})

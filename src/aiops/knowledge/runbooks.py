@@ -24,6 +24,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 DATA_DIR = Path(__file__).parent / "data" / "runbooks"
+# the runbook of each fault type (aiops.agent.prompt.FAULTS)
+RUNBOOK_OF_FAULT = {"cpu": "cpu-saturation", "memory": "memory-pressure",
+                    "disk": "disk-io-stress", "delay": "network-delay", "loss": "packet-loss",
+                    "socket": "socket-exhaustion", "code": "code-level-fault"}
 
 K1, B = 1.5, 0.75
 EXACT_ID_SCORE = 1000.0  # a query that is exactly a runbook id

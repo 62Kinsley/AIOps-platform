@@ -157,6 +157,29 @@ export interface Session {
   root_causes: { service: string; metric: string }[] | null;
   turns: number | null;
   steps: Step[];
+  reports?: { reporter: string; report: Report }[];
+}
+
+/** An incident report (aiops-eval report): written from the investigation, without the truth. */
+export interface Report {
+  summary: string;
+  root_cause: {
+    service: string;
+    fault_type: string;
+    confidence: "high" | "medium" | "low";
+    confidence_reason: string;
+  };
+  timeline: { t_s: number; service: string; event: string }[];
+  impact: { service: string; symptom: string }[];
+  evidence: {
+    claim: string;
+    calls: number[];
+    check: "supported" | "contradicted" | "not_found";
+    note: string;
+  }[];
+  ruled_out: { service: string; reason: string }[];
+  remediation: { action: string; why: string; risk: "low" | "medium" | "high" }[];
+  verification: string[];
 }
 
 type Params = Record<string, string | number | null | undefined | string[]>;

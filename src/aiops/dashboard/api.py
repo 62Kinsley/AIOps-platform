@@ -299,6 +299,10 @@ def create_app(database_url: str | None = None, static_dir: Path | None = None,
         row["steps"] = conn.execute("""
             SELECT seq, kind, tool, input, output, is_error FROM steps
             WHERE case_id = %s AND run = %s ORDER BY seq""", (case_id, run_name)).fetchall()
+        # incident reports hold no ground truth either: they come from the investigation
+        row["reports"] = conn.execute("""
+            SELECT reporter, report FROM reports WHERE case_id = %s AND run = %s
+            ORDER BY reporter""", (case_id, run_name)).fetchall()
         return _clean(row)
 
     if static_dir is not None and (static_dir / "index.html").is_file():

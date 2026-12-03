@@ -46,3 +46,15 @@ summary: One service's disk I/O jumps; disk-bound work (databases, file writes, 
 
 A disk-heavy batch job or backup, a stress process writing to disk, a slow or full volume, an
 inefficient query that scans data.
+
+## Remediation
+
+1. **Contain.** Find the process doing the I/O (per-process disk statistics in the container
+   or on the node) and stop or throttle it if it is not part of the service's work: a stray
+   job, a backup or a runaway log writer.
+2. **Find the cause.** Check log levels and log volume, temporary files, a compaction or
+   batch job, and the volume's IOPS or throughput limits.
+3. **Fix.** Lower the log level or rotate logs, move scratch data off the service's volume,
+   schedule batch work away from serving hours, or give the volume more IOPS.
+4. **Verify.** The service's disk I/O returns to its baseline, and its request latency
+   follows.
