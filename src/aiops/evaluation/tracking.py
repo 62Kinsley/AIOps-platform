@@ -9,8 +9,9 @@ scored, the scores. :func:`sync` copies each run into one MLflow run of an exper
   (means over datasets, the same numbers as ``aiops-eval compare``), per dataset, and the
   cost per case; the judges' shares (right for the right reasons, hallucinated...) and the
   report grades, when the run has them;
-- **artifacts**: ``run.json``, ``scores.json``, ``case_scores.csv``, and the run's failures
-  (:mod:`aiops.evaluation.failures`) when written;
+- **artifacts**: ``run.json``, ``scores.json``, ``case_scores.csv``, and ``failures.csv``,
+  where each case went wrong (:mod:`aiops.evaluation.failures`), whose shares are logged
+  as ``failures/...`` metrics;
 - **tags**: ``aiops.run`` (the run's name) and a fingerprint of the files it was made from.
 
 Syncing again skips the runs whose files are unchanged and replaces the others, so the
@@ -30,6 +31,8 @@ import hashlib
 import json
 import math
 import re
+import shutil
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -45,7 +48,7 @@ from aiops.evaluation.scoring import SCORES_FILE, score_cases
 EXPERIMENT = "aiops-rca"
 RUN_TAG = "aiops.run"
 FINGERPRINT_TAG = "aiops.fingerprint"
-SYNC_VERSION = "1"  # bump when what a run logs changes, so that every run is synced again
+SYNC_VERSION = "2"  # bump when what a run logs changes, so that every run is synced again
 CASE_SCORES_FILE = "case_scores.csv"
 FAILURES_FILE = "failures.csv"
 # compare's cost columns are means per case
@@ -82,7 +85,7 @@ def fingerprint(runs_dir: Path, name: str) -> str:
     """A hash of every file a run's MLflow record is made from."""
     digest = hashlib.sha256(SYNC_VERSION.encode())
     for part in _parts(runs_dir, name):
-        files = [part / RUN_FILE, part / "predictions.jsonl", part / FAILURES_FILE]
+        files = [part / RUN_FILE, part / "predictions.jsonl"]
         files += sorted(part.glob("judgments/*/predictions.jsonl"))
         files += sorted(part.glob("reports/*/grades/*/predictions.jsonl"))
         for path in files:
@@ -100,8 +103,8 @@ def run_record(layout: DataLayout, runs_dir: Path, name: str) -> dict[str, Any]:
     """What one run logs: params, metrics, tags and artifact paths. ``A+B`` joins runs as
     ``aiops-eval compare`` does (B's cases over A's)."""
     from aiops.evaluation.cli import load_run
-    from aiops.evaluation.judge import load_judgments, summarize_judgments
-    from aiops.evaluation.runner import load_predictions
+    from aiops.evaluation.failures import failure_table, summarize_failures
+    from aiops.evaluation.judge import answer_sources, load_joined_judgments, summarize_judgments
     from aiops.evaluation.report_judge import load_grades, summarize_grades
 
     parts = _parts(runs_dir, name)
@@ -131,18 +134,15 @@ def run_record(layout: DataLayout, runs_dir: Path, name: str) -> dict[str, Any]:
                     metrics[f"{dataset}/{metric_key(metric)}"] = float(value)
 
     # judges and report graders: each case's from the part of a joined run it comes from
-    source = {}
-    for part in parts:
-        source.update(dict.fromkeys(load_predictions(part)["case_id"], part))
+    source = answer_sources(Path(runs_dir), name)
+
     def own(frame: pd.DataFrame, part: Path) -> pd.DataFrame:
         return frame[frame["case_id"].map(source.get) == part]
 
     judges = sorted({d.parent.name for part in parts
                      for d in part.glob("judgments/*/predictions.jsonl")})
     for judge in judges:
-        judgments = pd.concat([own(load_judgments(part, judge), part) for part in parts
-                               if (part / "judgments" / judge / "predictions.jsonl").is_file()],
-                              ignore_index=True)
+        judgments = load_joined_judgments(Path(runs_dir), name, judge)
         if len(judgments):
             for key, value in summarize_judgments(judgments, len(judgments)).items():
                 if _finite(value):
@@ -157,15 +157,30 @@ def run_record(layout: DataLayout, runs_dir: Path, name: str) -> dict[str, Any]:
                 if _finite(value):
                     metrics[f"{reporter}/{metric_key(key)}"] = float(value)
 
+    # where it goes wrong (aiops.evaluation.failures), logged and attached
+    failures = failure_table(predictions, layout, scored=scored)
+    for key, value in summarize_failures(failures).items():
+        if _finite(value) and key != "cases":
+            metrics[f"failures/{metric_key(key)}"] = float(value)
     artifacts = [p for p in (parts[-1] / RUN_FILE, parts[-1] / SCORES_FILE,
-                             parts[-1] / CASE_SCORES_FILE, parts[-1] / FAILURES_FILE)
-                 if len(parts) == 1 and p.is_file()]
+                             parts[-1] / CASE_SCORES_FILE) if len(parts) == 1 and p.is_file()]
     updated = meta.get("updated")
-    return {"params": params, "metrics": metrics, "artifacts": artifacts,
+    return {"params": params, "metrics": metrics, "artifacts": artifacts, "failures": failures,
             "time_ms": int(datetime.fromisoformat(updated).timestamp() * 1000) if updated
             else int(time.time() * 1000),
             "tags": {RUN_TAG: name, FINGERPRINT_TAG: fingerprint(runs_dir, name),
                      "aiops.updated": updated or "", "aiops.joined": str(len(parts) > 1).lower()}}
+
+
+def _drop_local_artifacts(uri: str | None) -> None:
+    """A replaced run's artifacts, when they are local files (the run itself stays, deleted,
+    until ``mlflow gc``)."""
+    if uri and uri.startswith("file://"):
+        from urllib.parse import unquote, urlparse
+
+        path = Path(unquote(urlparse(uri).path))
+        if path.name == "artifacts" and path.is_dir():
+            shutil.rmtree(path.parent)
 
 
 def sync(layout: DataLayout, runs_dir: Path, names: list[str] | None = None, *,
@@ -194,6 +209,7 @@ def sync(layout: DataLayout, runs_dir: Path, names: list[str] | None = None, *,
             continue
         for old in existing:
             client.delete_run(old.info.run_id)
+            _drop_local_artifacts(old.info.artifact_uri)
         run = client.create_run(experiment_id, start_time=record["time_ms"], run_name=name,
                                 tags=record["tags"])
         stamp = record["time_ms"]
@@ -203,6 +219,10 @@ def sync(layout: DataLayout, runs_dir: Path, names: list[str] | None = None, *,
             client.log_batch(run.info.run_id, metrics=metrics[i:i + 1000],
                              params=params if i == 0 else [])
         for path in record["artifacts"]:
+            client.log_artifact(run.info.run_id, str(path))
+        with tempfile.TemporaryDirectory(prefix="aiops-mlflow-") as tmp:
+            path = Path(tmp) / FAILURES_FILE
+            record["failures"].to_csv(path, index=False)
             client.log_artifact(run.info.run_id, str(path))
         client.set_terminated(run.info.run_id, end_time=stamp)
         out.append((name, "replaced" if existing else "logged"))
