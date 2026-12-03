@@ -23,6 +23,17 @@ away, to see where its accuracy comes from ([below](#model-comparison-and-ablati
 and judges whether the answer was right for the right reasons
 ([below](#llm-as-a-judge)).
 
+**Method comparison:** statistics, a fixed pipeline and the agent; each module taken away
+in turn; models, prompt versions and repeated runs; and runbook search by keywords or
+embeddings in ChromaDB ([below](#method-comparison)).
+
+**Synthetic distractors:** cases with a planted anomaly that is not the root cause, to see
+which methods it misleads ([below](#synthetic-distractors)).
+
+**Diagnostic reports:** a stage after the investigation that checks the agent's evidence
+and writes an incident report with remediation, graded for actionability
+([below](#diagnostic-reports)).
+
 **Dashboard:** React, TypeScript, FastAPI and PostgreSQL. It shows every run's scores,
 replays the agents' investigations step by step, and runs the agent live on a case
 ([below](#dashboard)).
@@ -35,6 +46,7 @@ uv run aiops-data download --all          # 735 cases, 3.4 GB (or: -d RE2-OB, --
 uv run aiops-data build                   # blind views + ground-truth tables + leakage audit
 uv run aiops-data inspect                 # what is downloaded / built
 uv run aiops-data inspect RE2-OB-0078b4ee # load one case's metrics, logs and traces
+uv run aiops-data distractors --to ~/aiops-data/distractors --split test --per-group 1
 uv run aiops-monitoring-server            # MCP servers (stdio); see Phase 2 below
 uv run aiops-knowledge-server
 uv run aiops-eval run anomaly             # score the no-LLM baseline on every case
@@ -988,10 +1000,11 @@ something else, on particular faults:
   - The judge's grades are the same as with all tools.
   - RCAEval's faults show in the faulty service's own telemetry, so the call graph is
     rarely needed. A system with longer call chains might need it.
-- **Not measured:**
-  - Reflection, since the agent has no such module (C tests a reflection prompt).
-  - Actionability, since the answers carry no remediation: the diagnostic reports of
-    Phase 4 will.
+- **Two modules are tested elsewhere:**
+  - **Reflection.** The agent has no such module. C tests a reflection prompt, and
+    *Synthetic distractors* tests it where it should matter most. It helps in neither.
+  - **Actionability.** The answers carry no remediation. *Diagnostic reports* grades the
+    reports' remediation, with and without the runbooks: the runbooks don't change it.
 
 ### Runbook search: keywords or embeddings
 
@@ -1123,6 +1136,186 @@ V2, and the judge's grades, are from each version's first run.
   plan's limits. The 5-hour limit stopped the work four times, and the batches waited
   each one out.
 
+## Synthetic distractors
+
+RCAEval's incidents are clean: one fault, and little else going on. Real ones come with noise:
+a batch job eating CPU on another service, a slow leak, a component that starts logging
+errors for its own reasons. Does a planted anomaly that is *not* the root cause lead the
+methods astray?
+
+**How they are made** (`aiops-data distractors`, in `src/aiops/data/distractors.py`):
+- **Copies.** It copies chosen cases into a separate data directory and plants one
+  anomaly in each.
+- **The bystander.** The anomaly goes on a *bystander*: a real service of the system other
+  than the root cause. When possible, it is one that neither depends on the root cause nor
+  is depended on by it, so its anomaly cannot be a symptom of the fault.
+- **The fault is left as it is**, so the ground truth stays the same.
+- **Four kinds,** taken in turn within each dataset:
+
+  | Kind | What is planted on the bystander | When |
+  |---|---|---|
+  | `cpu-spike` | CPU rises and stays up (a noisy neighbour) | 10–60 s after the alert |
+  | `memory-leak` | Memory climbs steadily to the end of the window | from 10–60 s after the alert |
+  | `early-onset` | Like `cpu-spike`, so the first service to change is not the root cause | 30–90 s *before* the alert |
+  | `error-logs` | A new error every 1–4 s (cases with logs only) | from 10–60 s after the alert |
+
+- **Sized like the fault.** Each distractor is as large as the fault: its factor is the
+  largest change of the root cause's own metrics, kept within 3–20x for CPU and 2–10x for
+  memory (median 16x).
+  - The injected faults are strong, so a small distractor would be dismissed on size
+    alone.
+  - One this large can only be told from the fault by how it behaves: what it affects,
+    when it starts, and which mechanism it follows.
+- **Isolation.** The generator is evaluator-side code, since it reads the labels to choose
+  the bystander and size the distractor. The copies are an ordinary blind view, with the
+  same case ids and labels. What was planted where stays in `labels/distractors.json`, and
+  the agent sees an ordinary case.
+- **Disk.** Unchanged files are hardlinks: 192 cases take 191 MB.
+
+`compare --distractors` adds three columns:
+- `fooled`: the share of cases where the bystander's service is ranked first;
+- `distractor top 3`: where it is ranked in the top three;
+- `mentioned`: where the answer's evidence names it.
+
+On the original cases, the same table is the control: how often a method ranks that
+service first when nothing was planted there.
+
+**Results** on the 192 test cases of the model comparison, each paired with its original
+(`benchmarks/distractors.toml`). The agent runs used v4's tools, as the runs on the
+originals did.
+
+| Method | AC@1 | with distractors | difference | fooled | distractor in top 3 | evidence names it |
+|---|---:|---:|---|---:|---:|---:|
+| `cpu` | 0.62 | 0.41 | −0.21 [−0.27, −0.15] | 0.42 | 0.64 | – |
+| `anomaly` | 0.77 | 0.63 | −0.13 [−0.19, −0.08] | 0.16 | 0.68 | – |
+| Haiku 5.5, V2 (built-in prompt) | 0.96 | 0.82 | −0.14 [−0.20, −0.08] | 0.16 | 0.65 | 0.79 |
+| Haiku 5.5, V3 (reflection) | 0.97 | 0.82 | −0.15 [−0.21, −0.09] | 0.15 | 0.67 | 0.78 |
+| Opus 5.5, medium | 0.97 | 0.91 | −0.07 [−0.12, −0.02] | 0.08 | 0.74 | 0.69 |
+
+On the originals, no method ranks the would-be bystander first in more than 1% of cases.
+Here is the share fooled, per kind of distractor:
+
+| Method | cpu-spike (67) | early-onset (48) | error-logs (30) | memory-leak (47) |
+|---|---:|---:|---:|---:|
+| `cpu` | 0.70 | 0.67 | 0.00 | 0.02 |
+| `anomaly` | 0.21 | 0.19 | 0.03 | 0.13 |
+| Haiku, V2 | 0.18 | 0.38 | 0.00 | 0.00 |
+| Haiku, V3 | 0.15 | 0.40 | 0.00 | 0.00 |
+| Opus | 0.13 | 0.12 | 0.00 | 0.02 |
+
+- **Every method loses accuracy. The agent's lead depends on the model.**
+  - Haiku loses as much as the `anomaly` baseline: both are fooled in 16% of the cases,
+    though on different ones (9 of 30 in common).
+  - Opus loses half as much.
+- **The agents see the distractor.** Their evidence names it in 69–79% of the cases, and
+  most of the time they set it aside.
+- **The early onset is Haiku's weak spot.**
+  - 38% of these distractors fooled Haiku. It leans on "which service changed first", the
+    rule this distractor breaks.
+  - Opus was fooled by 12%: it also asks whether the change explains the callers'
+    symptoms.
+- **Opus is fooled where metrics are all there is.**
+  - On RE1 it was fooled in 11 of 75 cases (15%), against 2 of 90 on RE2. In RE2, logs and
+    traces show that the bystander's CPU affects nothing.
+  - With metrics alone, a CPU plateau the size of a CPU fault looks like one.
+  - Its 16 fooled cases are nearly all (15) among Haiku's 30: they are the hard ones.
+- **Error logs and memory climbs fool no agent (0–2%).** The agents check whether a
+  service's errors or memory explain the callers' symptoms, and here they explain nothing.
+  The `anomaly` baseline takes 13% of the memory climbs.
+- **The reflection prompt doesn't help** (*C. Models and prompt versions*, above). V3 is
+  fooled as often as V2, and in 25 of its 29 cases on the same ones.
+- **The fault type suffers less.** Opus's fault accuracy goes from 0.79 to 0.75 (−0.03
+  [−0.08, +0.01]): a fooled answer misses the service, not the fault's reading.
+- **Cost:** Opus 192 cases at $0.14 each, and Haiku 2 × 192 at half a cent. That is about
+  $29 at API prices.
+
+## Diagnostic reports
+
+An answer, a ranked list with an evidence summary, is not what an on-call engineer needs at
+2 a.m. `aiops-eval report` adds a stage after the investigation that turns the answer into
+an incident report. The code is in `src/aiops/agent/report.py`.
+
+**The reporter.**
+- **What it sees.** It sees what the agent saw: its tool calls with what they returned,
+  its notes, and its answer. It never sees the ground truth. It runs in a `claude -p`
+  session without tools, checked like the judge's, on Sonnet 5.5 by default.
+- **It verifies the evidence.** It breaks the agent's evidence into claims and checks each
+  against the tool outputs: supported, contradicted or not found. The report rests on the
+  supported claims.
+- **It writes the report:**
+  - a summary;
+  - the root cause and fault type, with a confidence and the reason for it;
+  - a timeline of onsets;
+  - the services affected;
+  - the evidence, each claim with its check and the calls it comes from;
+  - the candidates ruled out, and why;
+  - remediation steps, in the order contain, find the cause, fix, each with its risk;
+  - how to verify the fix.
+- **The runbook.** It also gets the runbook of the fault type the agent named, unless
+  `--no-runbook`. Each fault's runbook now ends in a *Remediation* section, written for the
+  fault type and not for any case.
+- **Where reports go.** They are kept in `runs/<run>/reports/<reporter>/`, apart from the
+  run's answers, which they never change.
+- **The dashboard.** The case replay shows a run's reports after its answer.
+
+```bash
+uv run aiops-eval report agent-opus-5-5-medium-v4 --case TT-270e8011            # write
+uv run aiops-eval report agent-opus-5-5-medium-v4 --case TT-270e8011 --grade    # and grade
+uv run aiops-eval report agent-opus-5-5-medium-v4 --show TT-270e8011            # as Markdown
+```
+
+**Grading actionability** (`--grade`, `src/aiops/evaluation/report_judge.py`). A grader,
+also Sonnet and also tool-free, reads the ground truth with the report. It grades:
+- **remediation fit:** whether the steps address the true root cause and its fault's
+  mechanism (`fits`), only the service (`partly`), or another service or fault (`misses`);
+- **specificity;**
+- **safety:** whether a step could make things worse without need;
+- **verification:** whether it names signals to watch;
+- **actionability**, from 1 to 5: 5 when an engineer could follow the steps now and they
+  would resolve the incident.
+
+**Results.** The full agent's answers were reported (Opus 5.5 at medium effort), on the
+judge's 60-case sample (RE2 and RE3, balanced by fault). Each case got two reports, one
+with the runbook and one without, and both were graded. A report costs $0.11 at API
+prices, a grade $0.01. Seven of about 127 report sessions tried to call a tool that doesn't
+exist (the session has none) and were retried: the check fails any session that calls a
+tool.
+
+| Reports | fits | partly | misses | specific | risky | verification concrete | actionability |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| With the runbook | 0.83 | 0.13 | 0.03 | 1.00 | 0.00 | 1.00 | 3.82 |
+| Without it | 0.83 | 0.13 | 0.03 | 1.00 | 0.00 | 1.00 | 3.82 |
+
+- **The runbooks' remediation adds nothing here.** A case's two reports get the same grade
+  in 52 of the 60 cases; 4 do better with the runbook and 4 worse (difference 0.00 [−0.08,
+  +0.10]).
+  - The model already knows the standard remediation for CPU, memory, disk, network,
+    socket and code faults.
+  - The runbooks' value is in naming the fault type (*B. Ablations*, above), not in what
+    to do about it.
+  - The idea that runbooks might matter for actionability rather than accuracy doesn't
+    hold for these faults.
+- **A report is as good as its diagnosis.** Actionability averages 3.98 when the agent
+  named the fault type right (51 cases), and 2.89 when it didn't (9). Steps for the wrong
+  fault target the right service but the wrong mechanism.
+- **The confidence means something.**
+  - All 21 reports marked high had both the root cause and the fault type right.
+  - Every error was among the 39 marked medium (root cause 0.97, fault type 0.77). None
+    was marked low.
+  - So a high-confidence report is safe to act on, and a medium one asks for a second
+    look.
+  - The reporter also names what the investigation left out. In TT-270e8011 it noted that
+    neither logs nor traces were read, "so a code fault is not excluded", and the fault
+    was a code fault.
+- **The reporter's check of the evidence and the judge's agree only loosely.**
+  - Both flag about one report in ten as resting on a contradicted claim (10% and 12%),
+    but not the same ones: the same verdict in 85% of the reports, Cohen's kappa 0.22.
+    Both flag 2, the reporter alone 4, and the judge alone 5.
+  - Of the reporter's 507 claim checks, 93% are supported, 1.2% contradicted and 5.7% not
+    found.
+  - Plain contradictions are caught. Finer ones, such as a number read off the wrong
+    series, slip past one checker or the other.
+
 ## Dashboard
 
 A web dashboard over the runs: React and TypeScript in `web/`, a FastAPI service in
@@ -1139,8 +1332,11 @@ A web dashboard over the runs: React and TypeScript in `web/`, a FastAPI service
   step. Each step shows the tool, its arguments and what it returned, and the replay ends
   on each run's answer and evidence. The ground truth stays hidden until you reveal it.
   The reveal also shows what the LLM judge found of each answer: its verdict, its
-  rationale, and each claim, found or not in the tool outputs. `?step=all` opens a replay
-  with every step shown, and `?reveal=1` opens it with the answer revealed.
+  rationale, and each claim, found or not in the tool outputs. When the replay reaches the
+  answer, the run's incident reports follow (see [Diagnostic reports](#diagnostic-reports)):
+  remediation, verification, the evidence as the reporter checked it, and the timeline.
+  They come from the investigation alone, so they show before the reveal. `?step=all` opens
+  a replay with every step shown, and `?reveal=1` opens it with the answer revealed.
 - **Annotate:** people grade a sample of judged answers with the judge's rubric, to check
   the judge (see [LLM-as-a-judge](#llm-as-a-judge)). The judge's verdict and the model stay
   hidden. `?annotator=<name>` fills in the name.

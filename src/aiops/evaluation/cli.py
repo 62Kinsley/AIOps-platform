@@ -6,6 +6,7 @@
     aiops-eval compare anomaly anomaly-common --split test --per-group 1
     aiops-eval batch benchmarks/model-comparison.toml --dry-run   # a plan of runs
     aiops-eval judge agent-opus-5-5-medium-v3 --split test --per-group 1   # LLM-as-a-judge
+    aiops-eval report agent-opus-5-5-medium-v4 --case TT-270e8011 --grade  # incident reports
 
 A run lives in <data dir>/runs/<name>/ (name: --name, default the method):
 run.json and predictions.jsonl, which are label-free, and after scoring
@@ -130,6 +131,20 @@ def main(argv: list[str] | None = None) -> int:
                        help="compare the judge with a person's annotations "
                             "(runs/annotations/ANNOTATOR.jsonl), and stop")
 
+    report = sub.add_parser("report", help="incident reports of a run's answers: evidence "
+                                           "checked, remediation, verification")
+    report.add_argument("runs", nargs="+", metavar="RUN", help="agent runs")
+    _selection_args(report)
+    report.add_argument("--reporter-model", default="claude-sonnet-5-5",
+                        help="the reporter's model (default: %(default)s)")
+    report.add_argument("--reporter-effort", default="medium", choices=EFFORTS)
+    report.add_argument("--no-runbook", action="store_true",
+                        help="write the reports without the fault's runbook (its remediation)")
+    report.add_argument("--jobs", type=int, default=2, help="reports at once (default: 2)")
+    report.add_argument("--grade", action="store_true",
+                        help="then grade the reports' actionability against the ground truth")
+    report.add_argument("--show", metavar="CASE", help="print one case's report and stop")
+
     runbooks = sub.add_parser("runbooks", help="replay a run's runbook searches with each "
                                                "ranking: is the fault's runbook found?")
     runbooks.add_argument("runs", nargs="+", metavar="RUN", help="agent runs")
@@ -142,6 +157,9 @@ def main(argv: list[str] | None = None) -> int:
     _selection_args(compare)
     compare.add_argument("--per-dataset", action="store_true",
                          help="also show AC@1, fine Avg@5 and fault acc per dataset")
+    compare.add_argument("--distractors", action="store_true",
+                         help="also show how often each run ranked the planted distractor first "
+                              "(a data directory of aiops-data distractors)")
     compare.add_argument("--ci", action="store_true",
                          help="also show 95%% bootstrap intervals, and each run's difference from "
                               "the first run")
@@ -151,7 +169,8 @@ def main(argv: list[str] | None = None) -> int:
     runs_dir = args.runs_dir or layout.root / "runs"
     try:
         return {"run": _run, "score": _score, "compare": _compare, "batch": _batch,
-                "judge": _judge, "runbooks": _runbooks}[args.command](args, layout, runs_dir)
+                "judge": _judge, "runbooks": _runbooks,
+                "report": _reports}[args.command](args, layout, runs_dir)
     except (FileNotFoundError, KeyError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
@@ -474,6 +493,70 @@ def _judge(args, layout: DataLayout, runs_dir: Path) -> int:
     return status
 
 
+REPORT_COLUMNS = ["selected", "reported", "low confidence", "claims contradicted",
+                  "claims not found", "graded", "fits", "partly", "misses", "specific", "risky",
+                  "verification concrete", "actionability"]
+
+
+def _reports(args, layout: DataLayout, runs_dir: Path) -> int:
+    """Write (and grade) the incident reports of each run's selected answers."""
+    from aiops.agent.report import REPORTS_DIR, Reporter, load_reports, markdown
+    from aiops.data.dataset import public_case_id
+    from aiops.evaluation.report_judge import ReportGrader, load_grades, summarize_grades
+
+    reporter_name = (f"report-{args.reporter_model.removeprefix('claude-')}-{args.reporter_effort}"
+                     + ("-no-runbook" if args.no_runbook else ""))
+    if args.show:
+        for name in args.runs:
+            reports = load_reports(runs_dir / name, reporter_name)
+            found = {public_case_id(c): (c, r) for c, r in reports.items()}
+            found |= {c: (c, r) for c, r in reports.items()}  # by full or public id
+            if args.show not in found:
+                print(f"{name}: no {reporter_name} report of {args.show}")
+                continue
+            case_id, report = found[args.show]
+            print(markdown(report, public_case_id(case_id)))
+        return 0
+    rows, status = [], 0
+    for name in args.runs:
+        run_dir = runs_dir / name
+        reporter = Reporter(layout, run_dir, model=args.reporter_model,
+                            effort=args.reporter_effort, runbook=not args.no_runbook)
+        chosen = _selected(args, layout, _run_datasets(args.dataset, [load_predictions(run_dir)]))
+        wanted = [c for ids in chosen.values() for c in ids]
+        todo = {d: reporter.reportable(ids) for d, ids in chosen.items()}
+        print(f"{reporter.name} on {sum(map(len, todo.values()))} answers of {name}", flush=True)
+        try:
+            run_method(reporter, todo, layout, run_dir / REPORTS_DIR / reporter.name,
+                       jobs=args.jobs)
+            if args.grade:
+                grader = ReportGrader(layout, run_dir, reporter.name)
+                run_method(grader, {d: grader.gradable(ids) for d, ids in chosen.items()},
+                           layout, grader.out_dir, jobs=args.jobs)
+        except StopRun as stop:
+            print(f"stopped: {stop}\nFinished reports are kept; run the same command again "
+                  "later to continue.", file=sys.stderr)
+            status = STOPPED
+        reports = {c: r for c, r in load_reports(run_dir, reporter.name).items() if c in set(wanted)}
+        claims = [e["check"] for r in reports.values() for e in r["evidence"]]
+        row = {"run": name, "selected": len(wanted), "reported": len(reports),
+               "low confidence": (sum(r["root_cause"]["confidence"] == "low"
+                                      for r in reports.values()) / len(reports)) if reports
+               else math.nan,
+               "claims contradicted": claims.count("contradicted") / len(claims) if claims
+               else math.nan,
+               "claims not found": claims.count("not_found") / len(claims) if claims else math.nan}
+        grades = load_grades(run_dir, reporter.name, "grader-sonnet-5-5-medium")
+        row.update(summarize_grades(grades[grades["case_id"].isin(set(wanted))]))
+        rows.append(row)
+        if status == STOPPED:
+            break
+    print(f"\n{reporter_name}: shares of the reports; claims are the reporter's checks of the "
+          "investigator's evidence; fits ... actionability are the grader's (ground truth)")
+    print(_table(pd.DataFrame(rows), ["run"], REPORT_COLUMNS))
+    return status
+
+
 def _runbooks(args, layout: DataLayout, runs_dir: Path) -> int:
     """Each run's search_runbooks queries, ranked again by bm25, vector and hybrid."""
     from aiops.evaluation.retrieval import is_lookup, replay, run_queries, summarize_replay
@@ -545,6 +628,8 @@ def _compare(args, layout: DataLayout, runs_dir: Path) -> int:
             m: _spread(rows.loc[parts, m]) for m in SCORE_COLUMNS + ["s/case", "$/case"]}}
             for parts in repeated.values()])
         print(_table(table, ["run", "runs"] + SCORE_COLUMNS + ["s/case", "$/case"], []))
+    if args.distractors:
+        _print_distraction(runs, scored, layout, common)
     if args.ci:
         _print_ci(bootstrap(scored))
     if args.per_dataset:
@@ -557,6 +642,35 @@ def _compare(args, layout: DataLayout, runs_dir: Path) -> int:
             print(f"\n{metric} per fault type (cases), all datasets pooled")
             print(_table(pd.DataFrame(rows).rename(columns=labels), ["run"], list(labels.values())))
     return 0
+
+
+def _print_distraction(runs: dict, scored: dict, layout: DataLayout, common: set) -> None:
+    from aiops.data.distractors import load_distractors
+    from aiops.evaluation.distraction import distraction, summarize_distraction
+
+    planted = load_distractors(layout)
+    rows, kinds = [], {}
+    for name, predictions in runs.items():
+        cases = distraction(predictions[predictions["case_id"].isin(common)], planted)
+        if cases.empty:
+            continue
+        summary = summarize_distraction(cases, scored[name])
+        rows.append({"run": name, "cases": summary["cases"], "fooled": summary["fooled"],
+                     "distractor top 3": summary["distractor top 3"],
+                     "mentioned": summary["mentioned"]})
+        kinds[name] = summary["by_kind"]
+    if not rows:
+        print("\nno selected case has a distractor")
+        return
+    print("\ndistractors: shares of the cases; fooled = the distractor's service ranked first")
+    print(_table(pd.DataFrame(rows), ["run"], ["cases", "fooled", "distractor top 3",
+                                               "mentioned"]))
+    names = sorted({k for by in kinds.values() for k in by})
+    print("\nper kind of distractor: AC@1 / fooled (cases)")
+    table = pd.DataFrame([{"run": run, **{
+        f"{k} ({by[k]['cases']})": f"{by[k]['AC@1']:.2f} / {by[k]['fooled']:.2f}" if k in by
+        else "-" for k in names}} for run, by in kinds.items()])
+    print(_table(table, ["run"] + [c for c in table.columns if c != "run"], []))
 
 
 def _spread(values: pd.Series) -> str:

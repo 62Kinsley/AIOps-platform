@@ -45,3 +45,16 @@ summary: One service's memory jumps or ramps up; it may slow down from garbage c
 
 A memory leak in new code, an unbounded cache or queue, a large request or batch, a memory
 stress process, a memory limit set too low.
+
+## Remediation
+
+1. **Contain.** Restart the affected replicas (rolling, one at a time) to free the memory, and
+   raise the memory limit for now if the container is near it or being OOM-killed. A restart
+   only buys time when the cause is a leak.
+2. **Find the cause.** Take a heap profile or dump before the restart if you can. Look for a
+   leak (memory that only grows), an unbounded cache or queue, or a recent change or traffic
+   pattern that keeps large objects alive.
+3. **Fix.** Roll back the change or fix the leak; bound caches and queues; set the runtime's
+   heap size within the container limit.
+4. **Verify.** Memory stays flat after the fix (no steady climb), with no OOM kills or
+   restarts, and the service's latency is back to normal.

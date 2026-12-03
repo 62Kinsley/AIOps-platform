@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 
-import { api, type Judgment, type RunResult, type Session, type Step, type Truth } from "../api";
+import { api, type Judgment, type Report, type RunResult, type Session, type Step, type Truth } from "../api";
 import { Outcome } from "../components/charts";
 import { count, dollars, duration, seconds } from "../format";
 import { isAgent, paramsOf, runLabel, toolName, toolServer } from "../runs";
@@ -243,10 +243,91 @@ function SessionColumn(props: {
         )}
       </ol>
       {!steps.length && <p className="note">Press Play to replay the investigation.</p>}
+      {shown >= session.steps.length &&
+        (session.reports ?? []).map((r) => (
+          <ReportCard key={r.reporter} reporter={r.reporter} report={r.report} />
+        ))}
       {(props.judgments ?? []).map((j) => (
         <JudgeCard key={j.judge} judgment={j} />
       ))}
     </section>
+  );
+}
+
+const CHECK = { supported: "✓", contradicted: "✗", not_found: "?" } as const;
+
+/** The incident report written after the investigation: its claims checked against the tool
+ * outputs, the remediation and how to verify it. It holds no ground truth. */
+export function ReportCard({ reporter, report }: { reporter: string; report: Report }) {
+  const rc = report.root_cause;
+  const supported = report.evidence.filter((e) => e.check === "supported").length;
+  return (
+    <div className="answer" style={{ marginTop: 8 }}>
+      <div>
+        <strong>Incident report</strong> <span className="note">({reporter})</span>:{" "}
+        <strong>{rc.service}</strong>, {rc.fault_type} fault{" "}
+        <span className={rc.confidence === "high" ? "ok" : rc.confidence === "low" ? "bad" : ""}>
+          (confidence {rc.confidence})
+        </span>
+      </div>
+      <p className="evidence">{report.summary}</p>
+      <div className="panel-title" style={{ marginTop: 8 }}>Remediation</div>
+      <ol style={{ margin: "4px 0 0", paddingLeft: 20, fontSize: 13 }}>
+        {report.remediation.map((step, i) => (
+          <li key={i}>
+            <strong>{step.action}</strong> {step.why}{" "}
+            <span className={step.risk === "low" ? "note" : "bad"}>(risk {step.risk})</span>
+          </li>
+        ))}
+      </ol>
+      <details className="step-output">
+        <summary>Verification</summary>
+        <ul style={{ margin: "6px 0 0", paddingLeft: 18, fontSize: 13 }}>
+          {report.verification.map((v, i) => <li key={i}>{v}</li>)}
+        </ul>
+      </details>
+      <details className="step-output">
+        <summary>
+          Evidence: {supported} of {report.evidence.length} claims found in the tool outputs
+        </summary>
+        <ul style={{ margin: "6px 0 0", paddingLeft: 18, fontSize: 13 }}>
+          {report.evidence.map((e, i) => (
+            <li key={i}>
+              <span className={e.check === "supported" ? "ok" : "bad"}>
+                <span className="mark" aria-hidden>{CHECK[e.check]}</span>{" "}
+                {e.check.replace("_", " ")}
+              </span>
+              : {e.claim}
+              {e.calls.length > 0 && <span className="note"> (calls {e.calls.join(", ")})</span>}
+              {e.check !== "supported" && e.note && <span className="note"> ({e.note})</span>}
+            </li>
+          ))}
+        </ul>
+      </details>
+      <details className="step-output">
+        <summary>Timeline, impact and what was ruled out</summary>
+        <div className="table-wrap" style={{ marginTop: 6 }}>
+          <table>
+            <thead><tr><th className="num">t (s)</th><th>Service</th><th>Event</th></tr></thead>
+            <tbody>
+              {report.timeline.map((e, i) => (
+                <tr key={i}>
+                  <td className="num">{e.t_s}</td>
+                  <td>{e.service}</td>
+                  <td style={{ whiteSpace: "normal" }}>{e.event}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <ul style={{ margin: "6px 0 0", paddingLeft: 18, fontSize: 13 }}>
+          {report.impact.map((x, i) => <li key={`i${i}`}><strong>{x.service}</strong>: {x.symptom}</li>)}
+          {report.ruled_out.map((x, i) => (
+            <li key={`r${i}`}>Ruled out <strong>{x.service}</strong>: {x.reason}</li>
+          ))}
+        </ul>
+      </details>
+    </div>
   );
 }
 

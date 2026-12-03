@@ -44,3 +44,16 @@ summary: Calls to and from one service take longer by a roughly constant amount 
 
 Traffic shaping or a misconfigured network policy, a congested node or link, cross-zone
 routing, a sidecar proxy in trouble, an injected delay.
+
+## Remediation
+
+1. **Contain.** If only the replicas on one node are slow, move them to another node. If a
+   network rule adds delay to the pod (a traffic-control `netem` qdisc, a misbehaving sidecar
+   or network policy), remove it.
+2. **Find the cause.** Compare caller-side and callee-side latency of the calls into the
+   service: the gap is time on the network or in front of the service. Check the node's
+   network, the sidecar proxy, DNS lookups, and any recent change to network configuration.
+3. **Fix.** Remove the delay rule or the faulty proxy configuration, or fix the node's network.
+   Give callers sensible timeouts so that a slow dependency doesn't hold their threads.
+4. **Verify.** Caller-side latency of calls into the service returns to its baseline, and the
+   service's own latency stays where it was.

@@ -23,12 +23,8 @@ from aiops.data.catalog import DataLayout
 from aiops.data.ground_truth import load_labels
 from aiops.evaluation.runner import load_predictions
 from aiops.evaluation.scoring import fault_type
-from aiops.knowledge.runbooks import RunbookIndex
+from aiops.knowledge.runbooks import RUNBOOK_OF_FAULT, RunbookIndex
 from aiops.knowledge.vectors import RANKINGS, Embed, VectorRanking
-
-RUNBOOK_OF_FAULT = {"cpu": "cpu-saturation", "memory": "memory-pressure",
-                    "disk": "disk-io-stress", "delay": "network-delay", "loss": "packet-loss",
-                    "socket": "socket-exhaustion", "code": "code-level-fault"}
 
 
 def run_queries(run_dir: Path, case_ids: Iterable[str] | None = None) -> pd.DataFrame:

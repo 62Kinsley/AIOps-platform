@@ -45,3 +45,16 @@ summary: One service's CPU jumps to a plateau, its own operations slow down, and
 
 A runaway loop or background job, a stress process in the container, CPU limits (throttling)
 lowered by a configuration change, a noisy neighbour on the same node.
+
+## Remediation
+
+1. **Contain.** If the service's CPU is throttled at its limit, add replicas or raise the
+   limit for now, so that its callers stop timing out. If one replica is hot and the others
+   are not, take that one out of rotation.
+2. **Find the consumer.** Profile the process (or list the processes in the container): a
+   stray job or stress process, a hot loop, or a recent change that made a code path
+   expensive. Check the deploy history from just before the onset.
+3. **Fix.** Stop the stray process, or roll back the change. Then set CPU requests and limits
+   that fit the workload, with autoscaling on CPU if load varies.
+4. **Verify.** The service's CPU returns to its baseline, and its callers' latency and error
+   rates follow within minutes.

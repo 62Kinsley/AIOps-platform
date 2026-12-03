@@ -4,6 +4,7 @@
     aiops-data build                              # every dataset with downloaded cases
     aiops-data inspect                            # what is downloaded and built
     aiops-data inspect RE2-OB-1a2b3c4d            # load one blind case's metrics, logs, traces
+    aiops-data distractors --to ~/aiops-data/distractors --split test --per-group 1
 """
 
 from __future__ import annotations
@@ -50,10 +51,21 @@ def main(argv: list[str] | None = None) -> int:
     inspect = sub.add_parser("inspect", help="summarise the data, or one blind case")
     inspect.add_argument("case_id", nargs="?", help="e.g. RE2-OB-1a2b3c4d")
 
+    distract = sub.add_parser("distractors", help="copy cases into another data directory, each "
+                                                  "with an anomaly that is not the root cause")
+    distract.add_argument("--to", type=Path, required=True, help="the new data directory")
+    distract.add_argument("-d", "--dataset", nargs="+", metavar="DATASET",
+                          help="default: every built dataset")
+    distract.add_argument("--split", choices=["all", "dev", "test"], default="test")
+    distract.add_argument("--per-group", type=int, metavar="N",
+                          help="at most N cases per (root-cause service, fault)")
+    distract.add_argument("--seed", type=int, default=0, help="chooses kinds, bystanders, sizes")
+
     args = parser.parse_args(argv)
     layout = DataLayout(args.data_dir) if args.data_dir else DataLayout.default()
     try:
-        return {"download": _download, "build": _build, "inspect": _inspect}[args.command](args, layout)
+        return {"download": _download, "build": _build, "inspect": _inspect,
+                "distractors": _distractors}[args.command](args, layout)
     except (FileNotFoundError, FileExistsError, KeyError, RuntimeError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
@@ -85,6 +97,23 @@ def _build(args, layout: DataLayout) -> int:
               f"labels -> {report.labels_path}")
         for name, check in report.audit.items():
             print(f"  {_MARK[check['status']]}  {name:26} {check['detail']}")
+    return 0
+
+
+def _distractors(args, layout: DataLayout) -> int:
+    from collections import Counter
+
+    from aiops.data.distractors import build
+    from aiops.evaluation.scoring import select_cases
+
+    datasets = args.dataset or [d for d in DATASETS if (layout.blind / d / MANIFEST_FILE).is_file()]
+    cases = {d: select_cases(layout, d, args.split, None, args.per_group) for d in datasets}
+    planted = build(layout, args.to, cases, seed=args.seed)
+    kinds = Counter(d.kind for d in planted.values())
+    print(f"{len(planted)} cases with a distractor -> {args.to}: "
+          + ", ".join(f"{k} {n}" for k, n in sorted(kinds.items())))
+    print(f"run on them with --data-dir {args.to}; what was planted where is in "
+          f"{Path(args.to) / 'labels' / 'distractors.json'} (evaluator side)")
     return 0
 
 

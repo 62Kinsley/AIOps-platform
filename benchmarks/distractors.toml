@@ -1,0 +1,49 @@
+# Synthetic distractors: the 192 test cases of the model comparison (one per root cause and
+# fault), each with an anomaly planted on a bystander (aiops-data distractors). Run on the
+# distractor data directory; the runs without distractors are the earlier ones.
+#
+#   uv run aiops-data distractors --to ~/aiops-data/distractors --split test --per-group 1
+#   uv run aiops-eval --data-dir ~/aiops-data/distractors --runs-dir ~/aiops-data/runs \
+#       batch benchmarks/distractors.toml --dry-run
+#   uv run aiops-eval --data-dir ~/aiops-data/distractors --runs-dir ~/aiops-data/runs \
+#       compare agent-opus-5-5-medium-v3+agent-opus-5-5-medium-v4 \
+#       distract-agent-opus-5-5-medium-v4 --split test --per-group 1 --distractors --ci
+
+[batch]
+retries = 1
+max_wait_hours = 24
+
+[defaults]
+split = "test"
+per_group = 1
+
+[[run]]
+method = "anomaly"
+name = "distract-anomaly"
+
+[[run]]
+method = "cpu"
+name = "distract-cpu"
+
+[[run]]
+method = "trace-latency"
+name = "distract-trace-latency"
+datasets = ["RE2-OB", "RE2-TT", "RE3-OB", "RE3-TT"]
+
+[[run]]
+method = "agent"
+name = "distract-agent-haiku-5-5-medium-v4"  # V2, the built-in prompt
+model = "claude-haiku-5-5"
+jobs = 3
+
+[[run]]
+method = "agent"
+name = "distract-prompt-v3-haiku-5-5-medium"  # V3: a check against the alternatives
+model = "claude-haiku-5-5"
+prompt = "prompts/v3-reflection.txt"
+jobs = 3
+
+[[run]]
+method = "agent"
+name = "distract-agent-opus-5-5-medium-v4"
+jobs = 2

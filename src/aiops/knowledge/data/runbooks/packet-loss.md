@@ -39,3 +39,14 @@ summary: Requests to or from one service intermittently stall or fail; tail late
 
 A faulty network interface or link, an overloaded node or proxy, a misconfigured MTU, an
 injected loss.
+
+## Remediation
+
+1. **Contain.** Move the affected replicas to another node, or remove a traffic-control rule
+   that drops packets (a `netem` loss qdisc) if one is set on the pod.
+2. **Find the cause.** Check the interface's error and drop counters and TCP retransmissions on
+   the pod and its node, the sidecar proxy, and recent changes to the network or the node.
+3. **Fix.** Remove the rule, replace or repair the faulty node or link, and make callers retry
+   idempotent requests with backoff, so that a lossy link doesn't turn into failed requests.
+4. **Verify.** Retransmissions and timeouts on calls to the service fall back to their
+   baseline, and its callers' error rates follow.
