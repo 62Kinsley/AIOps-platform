@@ -1,0 +1,69 @@
+# Tests and the dashboard's build, on every pull request and on main.
+#
+# The tests run on synthetic data: RCAEval's data is not in the repository, and the agent
+# runs on a Claude Code login, so neither the benchmark nor the agent runs here. The tests
+# that need the real data skip themselves.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: Python tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      # for the dashboard's tests, which make and drop a database of their own
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      AIOPS_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # a test reads an earlier commit's prompt
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.1"
+          python-version: "3.12"
+          enable-cache: true
+      - name: Install
+        run: uv sync --locked --extra dashboard --extra rag
+      - name: Test
+        run: uv run pytest -rs
+
+  web:
+    name: Dashboard build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
