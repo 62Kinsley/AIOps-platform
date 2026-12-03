@@ -4,6 +4,9 @@ Each run is given as scored cases: the rows of
 :func:`~aiops.evaluation.scoring.score_cases`, plus the cost of each case
 (:data:`COST_COLUMNS`, see :func:`case_costs`). Every run must cover the same
 cases, so that its scores compare.
+
+:func:`bootstrap` gives each score a confidence interval, and each run's
+difference from the first run one too, from the same resampled cases.
 """
 
 from __future__ import annotations
@@ -17,7 +20,7 @@ from aiops.data.catalog import DATASETS
 from aiops.evaluation.scoring import FAULT_ACC, FAULT_TYPES, JOINT_ACC, macro_mean, summarize
 
 # means over datasets
-SCORE_COLUMNS = ["AC@1", "Avg@5", "MRR", "fine Avg@5", FAULT_ACC, JOINT_ACC]
+SCORE_COLUMNS = ["AC@1", "AC@3", "Avg@5", "MRR", "fine Avg@5", FAULT_ACC, JOINT_ACC]
 COST_COLUMNS = ["seconds", "tool_calls", "refused_calls", "cost_usd"]  # per case
 DATASET_METRICS = ("AC@1", "fine Avg@5", FAULT_ACC)
 FAULT_METRICS = ("AC@1", FAULT_ACC)
@@ -81,3 +84,57 @@ def compare(runs: Mapping[str, pd.DataFrame]) -> dict:
     return {"summary": summary, "datasets": datasets, "per_dataset": per_dataset,
             "faults": faults, "fault_cases": {f: int(counts[f]) for f in faults},
             "by_fault": by_fault}
+
+
+# bootstrap: each score from its per-case verdict
+CI_METRICS = {"AC@1": "top1", "AC@3": "top3", "MRR": "rr", FAULT_ACC: "fault_right",
+              JOINT_ACC: "joint_right"}
+
+
+def bootstrap(runs: Mapping[str, pd.DataFrame], *, samples: int = 2000, level: float = 0.95,
+              seed: int = 0) -> list[dict]:
+    """Percentile confidence intervals of the scores of :data:`CI_METRICS` (means over
+    datasets), resampling the cases within each dataset, and of each run's difference
+    from the first run on the same resampled cases (a paired bootstrap).
+
+    Returns a row per run: per metric, the score, its interval (``<metric> lo``/``hi``)
+    and, for runs after the first, the difference (``<metric> diff``, ``diff lo``,
+    ``diff hi``). Metrics a run doesn't have (fault acc of a baseline) are NaN.
+    """
+    first = next(iter(runs.values()))
+    order = first["case_id"].to_numpy()
+    datasets = first["dataset"].to_numpy()
+    rng = np.random.default_rng(seed)
+    groups = [np.flatnonzero(datasets == d) for d in dict.fromkeys(datasets)]
+    draws = [rng.integers(0, len(g), size=(samples, len(g))) for g in groups]
+    tail = (1 - level) / 2 * 100
+
+    def resampled(x: np.ndarray) -> np.ndarray:  # (samples,) means over datasets
+        return np.mean([x[g][d].mean(axis=1) for g, d in zip(groups, draws)], axis=0)
+
+    def point(x: np.ndarray) -> float:
+        return float(np.mean([x[g].mean() for g in groups]))
+
+    rows, base = [], {}
+    for i, (name, cases) in enumerate(runs.items()):
+        aligned = cases.set_index("case_id").loc[order]
+        row: dict = {"run": name}
+        for metric, column in CI_METRICS.items():
+            values = aligned[column]
+            if values.isna().all():  # e.g. a baseline names no fault type
+                row.update({metric: np.nan, f"{metric} lo": np.nan, f"{metric} hi": np.nan})
+                continue
+            x = values.astype(float).fillna(0.0).to_numpy()
+            dist = resampled(x)
+            row[metric] = point(x)
+            row[f"{metric} lo"], row[f"{metric} hi"] = np.percentile(dist, [tail, 100 - tail])
+            if i == 0:
+                base[metric] = (x, dist)
+            elif metric in base:
+                bx, bdist = base[metric]
+                diff = dist - bdist
+                row[f"{metric} diff"] = point(x) - point(bx)
+                row[f"{metric} diff lo"], row[f"{metric} diff hi"] = np.percentile(
+                    diff, [tail, 100 - tail])
+        rows.append(row)
+    return rows

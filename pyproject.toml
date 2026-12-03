@@ -24,6 +24,10 @@ dashboard = [
     "psycopg[binary]>=3.3.9",
     "uvicorn>=0.54.0",
 ]
+# runbook search by embeddings (search_runbooks --ranking vector|hybrid)
+rag = [
+    "chromadb>=1.5,<2",
+]
 
 [dependency-groups]
 dev = [

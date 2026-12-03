@@ -1,0 +1,30 @@
+# Does the runbook search matter? The agent describes the root cause's changes to
+# search_runbooks instead of reading the fault-types runbook by name
+# (prompts/symptom-search.txt), with the runbooks ranked three ways:
+#
+#   bm25    keywords (aiops.knowledge.runbooks)
+#   vector  embeddings of the runbooks' sections in ChromaDB (aiops.knowledge.vectors)
+#   hybrid  both, fused by reciprocal rank
+#
+# Haiku 5.5 on the 192 dev cases, about $0.9 a run. The built-in prompt, which reads the
+# fault-types runbook by name, is agent-haiku-5-5-medium-v4 on the same cases.
+#
+#   uv run aiops-eval batch benchmarks/runbook-ranking-dev.toml --dry-run
+
+[defaults]
+method = "agent"
+model = "claude-haiku-5-5"
+split = "dev"
+prompt = "prompts/symptom-search.txt"
+jobs = 3
+
+[[run]]
+name = "rag-bm25-haiku-5-5-medium"
+
+[[run]]
+name = "rag-vector-haiku-5-5-medium"
+runbook_ranking = "vector"
+
+[[run]]
+name = "rag-hybrid-haiku-5-5-medium"
+runbook_ranking = "hybrid"

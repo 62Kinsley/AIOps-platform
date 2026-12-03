@@ -52,8 +52,8 @@ from typing import Any
 
 import pandas as pd
 
-from aiops.agent.claude_code import (ANSWER_TOOL, LIMIT_MESSAGE, UsageLimit, _child_env,
-                                     _json_object, find_claude)
+from aiops.agent.claude_code import (_child_env, find_claude, parse_tool_free,
+                                     tool_free_command)
 from aiops.agent.transcripts import read_steps
 from aiops.data.catalog import DataLayout
 from aiops.data.dataset import BlindCase
@@ -264,62 +264,29 @@ class Judge:
 
     def command(self) -> list[str]:
         """A session that only reads its input (stdin) and answers in the judgment schema."""
-        cmd = [self.claude_bin, "-p", "--model", self.model, "--system-prompt", JUDGE_PROMPT,
-               "--json-schema", json.dumps(JUDGMENT_SCHEMA), "--tools", "", "--restricted",
-               "--strict-mcp-config", "--permission-mode", "dontAsk",
-               "--no-session-persistence", "--output-format", "stream-json", "--verbose"]
-        if self.effort:
-            cmd += ["--effort", self.effort]
-        return cmd
+        return tool_free_command(self.claude_bin, self.model, self.effort, JUDGE_PROMPT,
+                                 JUDGMENT_SCHEMA)
 
     def parse(self, stdout: str, *, stderr: str = "") -> tuple[dict, dict]:
         """The judgment, and the session's cost, from its stream-json transcript."""
-        init, result, calls = None, None, []
-        for line in stdout.splitlines():
-            if not line.startswith("{"):
-                continue
-            try:
-                message = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if message.get("type") == "system" and message.get("subtype") == "init":
-                init = message
-            elif message.get("type") == "assistant":
-                calls += [b.get("name") for b in (message.get("message") or {}).get("content") or []
-                          if isinstance(b, dict) and b.get("type") == "tool_use"]
-            elif message.get("type") == "result":
-                result = message
-        failed = result is None or result.get("is_error") or result.get("subtype") != "success"
-        report = f"{(result or {}).get('result') or ''} {stderr.strip()[-300:]}".strip()
-        if failed and LIMIT_MESSAGE.search(report):
-            raise UsageLimit(report[:300])
-        if init is None:
-            raise JudgeError("the judge's session did not start: " + (stderr.strip()[-300:] or
-                                                                      "no output"))
-        tools = set(init.get("tools") or []) - {ANSWER_TOOL}
-        if tools or init.get("mcp_servers"):
-            raise JudgeError(f"the judge's session had tools: {sorted(tools)}")
-        if init.get("model") != self.model:
-            raise JudgeError(f"the judge's session ran {init.get('model')}, not {self.model}")
-        if set(calls) - {ANSWER_TOOL}:
-            raise JudgeError(f"the judge called tools: {sorted(set(calls) - {ANSWER_TOOL})}")
-        if failed:
-            raise JudgeError(f"{(result or {}).get('subtype')}: {report[:300]}")
-        judgment = result.get("structured_output") or _json_object(result.get("result") or "")
+        judgment, usage = parse_tool_free(stdout, stderr=stderr, model=self.model,
+                                          who="the judge", error=JudgeError)
         if not judgment or set(JUDGMENT_SCHEMA["required"]) - set(judgment):
-            raise JudgeError("the judgment is incomplete: " + str(result.get("result"))[:300])
-        usage = result.get("usage") or {}
-        return judgment, {"cost_usd": result.get("total_cost_usd"),
-                          "duration_s": round((result.get("duration_ms") or 0) / 1000, 1),
-                          "tokens": {k: usage.get(k) for k in (
-                              "input_tokens", "output_tokens", "cache_read_input_tokens",
-                              "cache_creation_input_tokens")}}
+            raise JudgeError("the judgment is incomplete: " + str(usage["result"])[:300])
+        return judgment, {k: usage[k] for k in ("cost_usd", "duration_s", "tokens")}
 
 
 # --------------------------------------------------------------------------- results
 
+JUDGMENT_COLUMNS = ["case_id", "dataset", "error", "verdict", "answer_right",
+                    "root_cause_reasoning", "fault_type_reasoning", "mechanism",
+                    "relies_on_prior", "claims", "contradicted", "not_found", "unsupported",
+                    "rationale", "cost_usd"]
+
+
 def load_judgments(run_dir: Path, judge: str) -> pd.DataFrame:
-    """One row per judged case: the judgment's fields, flattened."""
+    """One row per judged case: the judgment's fields, flattened (no rows, but the columns,
+    before the first judgment)."""
     predictions = load_predictions(Path(run_dir) / JUDGMENTS_DIR / judge)
     rows = []
     for record in predictions.to_dict("records"):
@@ -337,7 +304,7 @@ def load_judgments(run_dir: Path, judge: str) -> pd.DataFrame:
                      "not_found": sum(c.get("support") == "not_found" for c in claims),
                      "unsupported": sum(c.get("support") != "supported" for c in claims),
                      "rationale": info.get("rationale"), "cost_usd": info.get("cost_usd")})
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows, columns=JUDGMENT_COLUMNS)
 
 
 def summarize_judgments(judgments: pd.DataFrame, selected: int) -> dict[str, Any]:

@@ -18,9 +18,20 @@ from aiops.mcp_support import InvalidRequest, close_matches
 
 
 class KnowledgeBase:
-    def __init__(self, topology_dir: Path | None = None, runbook_dir: Path | None = None):
+    """``ranking``: how search_runbooks ranks the runbooks, ``bm25`` (keywords), ``vector``
+    (embeddings in ChromaDB) or ``hybrid`` (both, fused); see :mod:`aiops.knowledge.vectors`.
+    ``embed`` replaces the embedding model (tests)."""
+
+    def __init__(self, topology_dir: Path | None = None, runbook_dir: Path | None = None,
+                 ranking: str = "bm25", embed=None):
+        from aiops.knowledge.vectors import RANKINGS, VectorRanking
+
+        if ranking not in RANKINGS:
+            raise ValueError(f"ranking must be one of {', '.join(RANKINGS)}, not {ranking!r}")
         self.topologies = load_topologies(topology_dir or topology_module.DATA_DIR)
         self.runbooks = RunbookIndex.load(runbook_dir or runbook_module.DATA_DIR)
+        self.ranking = ranking
+        self.vectors = None if ranking == "bm25" else VectorRanking(self.runbooks, ranking, embed)
 
     # ------------------------------------------------------------------ topology
 
@@ -98,13 +109,26 @@ class KnowledgeBase:
         if not query or not query.strip():
             return {"runbooks": catalogue,
                     "hint": "pass a query (symptoms or a fault type) or a runbook id to read runbooks"}
-        hits = self.runbooks.search(query, top_k)
-        found = {r.id for r, _ in hits}
+        if self.vectors is None:  # bm25: the answer of every earlier version, unchanged
+            hits = self.runbooks.search(query, top_k)
+            found = {r.id for r, _ in hits}
+            return {
+                "query": query,
+                "results": [{"id": r.id, "title": r.title, "applies_to": r.applies_to,
+                             "score": round(score, 2), "summary": r.summary, "body": r.body}
+                            for r, score in hits],
+                "other_runbooks": [{"id": c["id"], "title": c["title"]} for c in catalogue
+                                   if c["id"] not in found],
+            }
+        hits = self.vectors.search(query, top_k)
+        found = {r.id for r, _, _ in hits}
         return {
             "query": query,
+            "ranking": self.ranking,
             "results": [{"id": r.id, "title": r.title, "applies_to": r.applies_to,
-                         "score": round(score, 2), "summary": r.summary, "body": r.body}
-                        for r, score in hits],
+                         "score": round(score, 4), "best_section": section,
+                         "summary": r.summary, "body": r.body}
+                        for r, score, section in hits],
             "other_runbooks": [{"id": c["id"], "title": c["title"]} for c in catalogue
                                if c["id"] not in found],
         }

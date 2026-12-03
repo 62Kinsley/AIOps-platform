@@ -1,0 +1,66 @@
+# The prompt versions on the test subset (192 cases, one per root cause and fault), each run
+# three times to show how much a run varies. The prompts were fixed on the dev split
+# (prompt-ladder-dev.toml) and not changed after. Haiku 5.5, about $11 in all.
+#
+#   V1  prompts/v1-direct.txt      the task and the answer, no how-to
+#   V2  the built-in prompt        how to investigate: evidence first
+#   V3  prompts/v3-reflection.txt  V2 + a check against the alternatives
+#   V4  prompts/v4-cited.txt       V3 + evidence as claims citing tool calls
+#
+#   uv run aiops-eval batch benchmarks/prompt-ladder-test.toml --dry-run
+
+[batch]
+retries = 1
+max_wait_hours = 24
+
+[defaults]
+method = "agent"
+model = "claude-haiku-5-5"
+split = "test"
+per_group = 1
+jobs = 3
+
+[[run]]
+name = "prompt-v1-haiku-5-5-medium"
+prompt = "prompts/v1-direct.txt"
+
+[[run]]
+name = "agent-haiku-5-5-medium-v4"
+
+[[run]]
+name = "prompt-v3-haiku-5-5-medium"
+prompt = "prompts/v3-reflection.txt"
+
+[[run]]
+name = "prompt-v4-haiku-5-5-medium"
+prompt = "prompts/v4-cited.txt"
+
+[[run]]
+name = "prompt-v1-haiku-5-5-medium-r2"
+prompt = "prompts/v1-direct.txt"
+
+[[run]]
+name = "agent-haiku-5-5-medium-v4-r2"
+
+[[run]]
+name = "prompt-v3-haiku-5-5-medium-r2"
+prompt = "prompts/v3-reflection.txt"
+
+[[run]]
+name = "prompt-v4-haiku-5-5-medium-r2"
+prompt = "prompts/v4-cited.txt"
+
+[[run]]
+name = "prompt-v1-haiku-5-5-medium-r3"
+prompt = "prompts/v1-direct.txt"
+
+[[run]]
+name = "agent-haiku-5-5-medium-v4-r3"
+
+[[run]]
+name = "prompt-v3-haiku-5-5-medium-r3"
+prompt = "prompts/v3-reflection.txt"
+
+[[run]]
+name = "prompt-v4-haiku-5-5-medium-r3"
+prompt = "prompts/v4-cited.txt"

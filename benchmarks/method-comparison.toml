@@ -1,0 +1,59 @@
+# Experiments A and B of the method comparison: the new Opus 5.5 runs, on the test split's
+# RE2 and RE3 cases (one per root cause and fault: 117 cases), where logs exist and, for
+# Online Boutique and Train Ticket, traces.
+#
+#   A3  pipeline-opus-5-5-medium: the fixed pipeline (aiops.agent.pipeline)
+#   A4  the agent with the five monitoring tools only (no knowledge: runbooks, topology)
+#   B   the agent without the metrics tools (detect_anomalies, query_metrics)
+#   B   RE3 reruns, with ids that don't name the dataset, of three ablations that ran
+#       with the old ids: without runbooks, without topology, and without logs alone
+#   C   Opus 5.5 at high effort on all 192 cases of the model comparison: the fourth
+#       configuration, since Claude Code runs Opus when asked for Fable 5.2 on this plan
+#
+# The full system (A5) and the baselines (A1, A2) are runs already made. Scores:
+#
+#   uv run aiops-eval compare agent-opus-5-5-medium-v3+agent-opus-5-5-medium-v4 \
+#       pipeline-opus-5-5-medium ... -d RE2 RE3 --split test --per-group 1 --ci
+#
+#   uv run aiops-eval batch benchmarks/method-comparison.toml --dry-run
+
+[defaults]
+method = "agent"
+model = "claude-opus-5-5"
+split = "test"
+per_group = 1
+datasets = ["RE2-OB", "RE2-SS", "RE2-TT", "RE3-OB", "RE3-SS", "RE3-TT"]
+jobs = 2
+
+[[run]]
+method = "pipeline"
+name = "pipeline-opus-5-5-medium"
+
+[[run]]
+name = "agent-opus-5-5-medium-v4-without-get_service_topology-search_runbooks"
+without = ["search_runbooks", "get_service_topology"]
+
+[[run]]
+name = "agent-opus-5-5-medium-v4-without-detect_anomalies-query_metrics"
+without = ["detect_anomalies", "query_metrics"]
+
+[[run]]
+name = "agent-opus-5-5-medium-v4-without-search_runbooks"
+without = ["search_runbooks"]
+datasets = ["RE3-OB", "RE3-SS", "RE3-TT"]
+
+[[run]]
+name = "agent-opus-5-5-medium-v4-without-get_service_topology"
+without = ["get_service_topology"]
+datasets = ["RE3-OB", "RE3-SS", "RE3-TT"]
+
+[[run]]
+name = "agent-opus-5-5-medium-v4-without-search_logs"
+without = ["search_logs"]
+datasets = ["RE3-OB", "RE3-SS", "RE3-TT"]
+
+[[run]]
+name = "agent-opus-5-5-high-v4"
+effort = "high"
+datasets = ["RE1-OB", "RE1-SS", "RE1-TT", "RE2-OB", "RE2-SS", "RE2-TT", "RE3-OB", "RE3-SS",
+            "RE3-TT"]

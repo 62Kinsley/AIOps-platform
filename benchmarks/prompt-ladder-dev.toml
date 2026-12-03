@@ -1,0 +1,30 @@
+# The prompt versions of the method comparison, first on the dev split, where they may be
+# changed: Haiku 5.5 (about half a cent a case), 192 dev cases each, about $3.5 in all.
+#
+#   V1  benchmarks/prompts/v1-direct.txt      the task and the answer, no how-to
+#   V2  the built-in prompt (46ff6d35)        how to investigate: evidence first
+#   V3  benchmarks/prompts/v3-reflection.txt  V2 + a check against the alternatives
+#   V4  benchmarks/prompts/v4-cited.txt       V3 + evidence as claims citing tool calls
+#
+#   uv run aiops-eval batch benchmarks/prompt-ladder-dev.toml --dry-run
+
+[defaults]
+method = "agent"
+model = "claude-haiku-5-5"
+split = "dev"
+jobs = 3
+
+[[run]]
+name = "prompt-v1-haiku-5-5-medium"
+prompt = "prompts/v1-direct.txt"
+
+[[run]]
+name = "agent-haiku-5-5-medium-v4"  # V2: the built-in prompt with the current tools
+
+[[run]]
+name = "prompt-v3-haiku-5-5-medium"
+prompt = "prompts/v3-reflection.txt"
+
+[[run]]
+name = "prompt-v4-haiku-5-5-medium"
+prompt = "prompts/v4-cited.txt"

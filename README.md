@@ -166,12 +166,13 @@ on-call engineer would use: telemetry of the incident, and knowledge about the s
 | | `search_logs` | Log templates whose frequency changed after the alert (new errors, restarts, services that went quiet); regex search |
 | | `query_traces` | Latency and error rate per operation and per service-to-service call, caller side vs callee side; one trace as a call tree |
 | Knowledge | `get_service_topology` | Services, who calls whom (with evidence), transitive dependencies and dependents, known background log noise |
-| | `search_runbooks` | BM25 search over 10 runbooks: triage workflow, fault propagation, telling fault types apart, and one per fault type (CPU, memory, disk, delay, loss, socket, code) |
+| | `search_runbooks` | Search over 10 runbooks (BM25 by default, or embeddings in ChromaDB: see *Runbook search* below): triage workflow, fault propagation, telling fault types apart, and one per fault type (CPU, memory, disk, delay, loss, socket, code) |
 
 ```bash
 uv run aiops-monitoring-server                    # stdio, reads $AIOPS_DATA_DIR (or --data-dir)
 uv run aiops-monitoring-server --common-metrics   # hide the column-presence shortcut
 uv run aiops-knowledge-server
+uv run --extra rag aiops-knowledge-server --ranking hybrid   # runbooks ranked by BM25 + embeddings
 uv run aiops-monitoring-server --transport streamable-http --port 8001   # or over HTTP
 
 # Try the tools in Claude Code, or in the MCP Inspector web UI:
@@ -205,6 +206,26 @@ digits and bounded (top-k lists, at most 30 series per call): with the default l
 costs at most about 3k tokens, and on the real data every tool answers in under 1.5 s. A bad argument (unknown case,
 service or metric, empty window) comes back as a tool error that names the valid choices.
 
+**Runbook search.** `search_runbooks` ranks the runbooks one of three ways
+(`aiops-knowledge-server --ranking`, or the agent's `--runbook-ranking`):
+- `bm25`, the default: keywords, over each runbook's title, keywords, summary and body.
+- `vector`: embeddings in [ChromaDB](https://www.trychroma.com/), in
+  `src/aiops/knowledge/vectors.py`.
+  - Each runbook is cut into its summary and its `##` sections, about 50 chunks in all.
+    The embedding model, ChromaDB's default all-MiniLM-L6-v2, reads at most 256 tokens,
+    so a whole runbook would be cut short.
+  - The model runs locally with ONNX: no API key, and no network once it has been
+    downloaded (to `~/.cache/chroma`, checked against its SHA-256).
+  - Each server process builds an in-memory collection on its first search, in about a
+    second. Concurrent agent sessions therefore share no database file.
+  - A runbook scores as its best chunk (cosine similarity), and the result names that
+    section. ChromaDB's anonymous telemetry is switched off.
+- `hybrid`: the BM25 and vector rankings fused by reciprocal rank (k = 60).
+
+In every ranking, a query that is a runbook id returns that runbook first. Results have
+the same form in all three, so they compare (see *Runbook search: keywords or embeddings*
+below). ChromaDB is an optional dependency: `uv sync --extra rag`.
+
 **Isolation.** The Monitoring server opens cases only through `BlindDataset`. No tool lists
 case ids: other cases' inject times would reveal labels through the injection order (see
 above). With `--common-metrics` it exposes only the metric columns that every case of the
@@ -232,6 +253,7 @@ uv run aiops-eval run anomaly                            # every built dataset, 
 uv run aiops-eval run anomaly -d RE2-OB --split dev --limit 5
 uv run aiops-eval score anomaly --split test --by-fault  # re-score a finished run
 uv run aiops-eval compare anomaly anomaly-common --split test --per-group 1
+uv run aiops-eval compare anomaly cpu --split test --per-group 1 --ci   # with 95% intervals
 ```
 
 **Scores.** Per dataset, AC@k is the share of cases whose root cause is in the method's
@@ -267,7 +289,9 @@ with the smallest id, and `test` is the rest (543 of the 735 cases). Tune a meth
 and report test. The evaluator makes the split from the labels; a method only ever sees
 the case in front of it. `--per-group N` keeps the first N cases of each group, so
 `--split test --per-group 1` is a smaller test set built the way dev is: 192 cases, each
-root cause and fault once. `--limit N` keeps the first N cases of each dataset.
+root cause and fault once. `--per-fault N` then keeps the first N cases of each fault of a
+dataset, a sample balanced by fault (the judge's, below). `--limit N` keeps the first N
+cases of each dataset.
 `--case ID ...` runs just the named cases, by full or public id. A case outside the
 `--split` given is an error, so naming a case can't bring a test case into work on dev.
 
@@ -280,11 +304,19 @@ a `name`, `params` and `rank(case) -> Prediction`. The runner and the baselines 
 import the labels module, and a test checks that. `compare` scores several runs side by
 side on the selected cases they all have, with each run's tool calls, time and cost per
 case. `--per-dataset` and `--by-fault` break its scores down.
+- `A+B` joins two runs, B's cases replacing A's. For example, `agent-opus-5-5-medium-v3+agent-opus-5-5-medium-v4`
+  takes RE3 from v4's rerun and the rest from v3.
+- `A,B,C` names repeats of one configuration. Each is scored, and a table gives the mean
+  and the range of each score over them.
+- `--ci` adds 95% bootstrap intervals of AC@1, AC@3, MRR, fault and joint accuracy. Cases
+  are resampled within each dataset, 2000 times. It also gives each run's difference from
+  the first run on the same resampled cases (a paired bootstrap). A difference whose
+  interval excludes 0 is one this sample can tell apart.
 
 **Batches.** `aiops-eval batch PLAN.toml` runs a plan of several runs, unattended. Each
 `[[run]]` takes what `aiops-eval run` takes, and `[defaults]` applies to all of them. Besides the selection,
 a run can set `cases`, `prompt` (a file, relative to the plan), `agent_version`,
-`max_tool_calls`, `timeout` and `retries`. The runs go in order:
+`max_tool_calls`, `timeout`, `retries` and `runbook_ranking`. The runs go in order:
 - When the account hits a usage limit, the batch reads the reset time from Claude Code's
   message ("resets 9:20pm (America/Los_Angeles)"), sleeps until then and carries on where
   it stopped. It gives up after `max_wait_hours` of waiting.
@@ -298,7 +330,10 @@ model and effort, and `--ingest` loads each finished run into the dashboard data
 `benchmarks/` holds the plans of this README's studies:
 - `model-comparison.toml`: the models and the ablations;
 - `test-split.toml`: the whole test split;
-- `smoke.toml`: a check that costs about five cents.
+- `smoke.toml`: a check that costs about five cents;
+- `method-comparison.toml`, `prompt-ladder-dev.toml`, `prompt-ladder-test.toml`,
+  `runbook-ranking-dev.toml` and `runbook-ranking-test.toml`: the method comparison (see
+  *Method comparison* below). The prompts are in `benchmarks/prompts/`.
 
 ```bash
 uv run aiops-eval batch benchmarks/model-comparison.toml --dry-run
@@ -307,7 +342,16 @@ uv run aiops-eval batch benchmarks/model-comparison.toml --ingest
 
 **Baselines** (test split, 543 cases). `anomaly` ranks services by their most anomalous
 metric series, using the robust z-score behind `detect_anomalies`. `anomaly-common` does
-the same on the metric columns that every case of the dataset has.
+the same on the metric columns that every case of the dataset has. Two more, for the method
+comparison below:
+- `cpu` does the same on CPU series only.
+- `trace-latency` ranks services by how much the time spent in their own spans grew after
+  the alert. It uses each service's 90th-percentile self time after the alert over the one
+  before; a span's self time is its duration minus its child spans'.
+  - A client span counts for the service it calls: its own time is the network and the
+    queueing in front of the callee, where a delay or loss injected into the callee shows.
+    This was chosen on the dev split, where it lifted AC@1 from 0.42 to 0.56.
+  - It needs traces, so it ranks Online Boutique and Train Ticket cases of RE2 and RE3 only.
 
 | Dataset | `anomaly` AC@1 | AC@3 | Avg@5 | fine Avg@5 | `anomaly-common` AC@1 | Avg@5 | random AC@1 |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -351,6 +395,12 @@ method side, and the command line (`run`, `score`, `compare`) on the synthetic m
 input, both perturbations, the isolation checks, usage limits, the summaries, Cohen's
 kappa, and judging from the command line. `tests/test_batch.py` covers plans and their checks, reading reset times, waiting out a
 limit, retries, the wait budget, and a batch from the command line.
+`tests/test_methods.py` covers the `cpu` and `trace-latency` baselines (self time, client
+spans, services without spans of their own), the fixed pipeline against a fake `claude`,
+joined and repeated runs, the bootstrap, and the per-fault selection.
+`tests/test_vectors.py` covers the runbook chunks, the vector and hybrid rankings (with a
+small stand-in embedding, so no model is downloaded), the server and agent options, and
+the replay of a run's searches.
 
 ## RCA agent
 
@@ -358,12 +408,20 @@ limit, retries, the wait budget, and a batch from the command line.
 tools. It runs on Claude Code's headless mode (`claude -p`), so all it needs is a Claude
 Code login (a claude.ai subscription or an API key).
 
+The project roadmap named LangChain and LangGraph for this agent. Both reach Claude
+through the API, and this project has a subscription but no API key, so Claude Code's
+headless mode runs the agent loop instead. The model decides which tool to call next, and
+the MCP servers are the same either way. The roadmap's ChromaDB is in the Knowledge server
+(*Runbook search*, above).
+
 ```bash
 uv run aiops-eval run agent --split dev --limit 2 --jobs 2   # 2 dev cases per dataset
 uv run aiops-eval run agent --model claude-sonnet-5-5 --effort low --split dev
 uv run aiops-eval run agent --without search_runbooks --split test --per-group 1  # ablation
 uv run aiops-eval run agent --case OB-0078b4ee --model claude-haiku-5-5   # one case
 uv run aiops-eval run agent --agent-version 985ffd5 --split dev --limit 1   # an older version
+uv run --extra rag aiops-eval run agent --runbook-ranking hybrid --split dev --limit 1
+uv run aiops-eval run pipeline --split dev --limit 1   # the tools in a fixed order, one LLM call
 ```
 
 Each case gets a fresh `claude -p` process in an empty temporary directory:
@@ -392,6 +450,26 @@ tools that are left. The prompt stays as it is, so it may name a tool that is go
 call to one is refused like a misnamed one and recorded. The run's name and parameters
 record what was taken away (`agent-opus-5-5-medium-without-search_runbooks`). Without
 `--without`, the command and the parameters are those of the seven-tool agent.
+
+**Runbook ranking.** `--runbook-ranking vector|hybrid` starts the Knowledge server with
+that ranking (see *Runbook search*). The run's name and parameters record it
+(`agent-haiku-5-5-medium-hybrid`). Without it, they are those of the BM25 agent.
+
+**The fixed pipeline.** `aiops-eval run pipeline` is the method comparison's step between
+the baselines and the agent (`src/aiops/agent/pipeline.py`). Code calls the same tools in a
+fixed order that follows the agent's instructions:
+1. the overview;
+2. `detect_anomalies` over the system, then for each of the three candidate services it
+   ranks highest;
+3. `search_logs` over the system and for the highest of those services that has logs;
+4. `query_traces` over the system;
+5. the topology;
+6. the `fault-types` runbook.
+
+The model then reads every output at once, in a session without tools (checked like the
+judge's), and answers in the agent's schema. The transcript holds the pipeline's calls as
+if a model had made them, so the judge and the dashboard read it like an agent's. A tool
+that crashes is a failed call, as the MCP server reports one to the agent.
 
 **Prompts and agent versions.**
 - `--prompt FILE` replaces the system prompt; `{max_tool_calls}` in it is filled in. The
@@ -567,7 +645,8 @@ the evaluator.
 ## Model comparison and ablations
 
 How much of the agent's accuracy comes from the model, and how much from each kind of
-tool? Both were measured on a smaller test set, `--split test --per-group 1`: one test
+tool? (The *Method comparison* below takes this further: other methods, more ablations,
+the judge's grades, prompt versions and repeated runs.) Both were measured on a smaller test set, `--split test --per-group 1`: one test
 case per root cause and fault, 192 cases (RE1 75, RE2 90, RE3 27). Every run used the
 current version's prompt and tools unchanged, and nothing was tuned on these results.
 The Opus figures come from its test-split run above. `aiops-eval compare` reproduces the
@@ -786,6 +865,263 @@ The evidence, by class:
     Sonnet, which came out lowest, so it can't explain the result.
 - **Cost.** 673 judgments, $36 at API prices: $0.05 per Sonnet judgment and $0.12 per Opus
   one.
+
+## Method comparison
+
+Does each part of the agent earn its place, or would something simpler do? Three experiments
+answer that, and a fourth looks at the runbook search:
+- **A** compares RCA methods, from statistics to the full agent.
+- **B** takes the agent's modules away one at a time.
+- **C** compares models and prompt versions.
+- The fourth asks whether ranking the runbooks by embeddings (ChromaDB) matters.
+
+**How they ran.**
+- **Cases.** A and B use the test split's RE2 and RE3 cases, one per root cause and fault:
+  117 cases. Every one has logs, and those of Online Boutique and Train Ticket have
+  traces. RE1 records metrics only, so most of these comparisons don't apply to it. C uses
+  all 192 cases of the model comparison above.
+- **Code.** Every new run ran from a frozen copy of the code with v4's tools (`a42d2e29`).
+  Rows of the earlier ablations take RE2 from those runs and RE3 from v4 reruns, whose
+  case ids don't name the dataset.
+- **Intervals** are paired bootstrap intervals (`compare --ci`). A difference is clear
+  only when its interval leaves out 0.
+- **Judge.** The judge (Sonnet, above) graded a sample of 60 of these answers per row,
+  balanced by fault: `--per-group 1 --per-fault 2`, six of each resource fault and 24 code
+  faults. "Sound" is the share right for the right reasons, and "prior" the share that
+  leaned on knowledge from outside the data.
+- **No tuning on test.** Three choices were made on the dev split and left alone after:
+  the trace baseline's client-span rule, the prompt versions, and the symptom-search
+  prompt.
+
+The plans are `benchmarks/method-comparison.toml`, `prompt-ladder-*.toml` and
+`runbook-ranking-*.toml`.
+
+### A. Methods: why an agent?
+
+A1 and A2 use no LLM. A3 calls the agent's tools in a fixed order, and the model then
+answers once (*The fixed pipeline*, above). A4 is the agent with the five monitoring tools
+only, choosing its own calls. A5 is the full agent. The full agent has no reflection step
+or in-loop check of its evidence: the judge checks evidence after the fact, and C tests a
+reflection prompt.
+
+| Method | AC@1 | fault acc | fault acc vs A5 | judge: sound | calls | s/case | $/case |
+|---|---:|---:|---|---:|---:|---:|---:|
+| A1 `cpu` | 0.61 | – | – | – | – | 0.01 | – |
+| A1 `anomaly` (all metrics) | 0.73 | – | – | – | – | 0.03 | – |
+| A2 `trace-latency` (78 traced cases) | 0.53 | – | – | – | – | 5.5 | – |
+| A3 fixed pipeline (Opus) | 1.00 | 0.93 | +0.11 [+0.03, +0.19] | 0.82 | 9.7 | 15 | 0.17 |
+| A4 monitoring tools only (Opus) | 0.98 | 0.61 | −0.21 [−0.30, −0.13] | 0.32 | 3.6 | 18 | 0.11 |
+| A5 full agent (Opus) | 0.98 | 0.82 | – | 0.63 | 4.9 | 20 | 0.13 |
+
+- **An LLM finds the root cause; the statistics don't.**
+  - The baselines rank the faulty service first in 61–73% of the cases. Every LLM method
+    gets 98–100% (`anomaly` −0.25 [−0.35, −0.16] against A5).
+  - On the 78 traced cases, the trace baseline gets 0.53, the metric one 0.74, and the
+    LLM methods 1.00.
+  - What the LLM adds is reading the telemetry as an engineer would: comparing onsets,
+    discounting callers that only show symptoms, and dismissing names that aren't
+    services (*Results*, above).
+- **The fixed pipeline names the fault type better than the agent.** It gets 26 of the 27
+  code faults against 20, because it always reads the logs.
+  - The agent skipped them in 3 of the 27 RE3 cases and named code in none of those.
+  - The gain is in Sock Shop, which has no traces, so only the logs show a code fault
+    (RE3-SS: 0.56 → 1.00). On the 78 traced cases it is +0.06 [−0.01, +0.14].
+  - The pipeline is worse on packet loss (0.73 against 0.87).
+  - It costs more: every output goes to the model, 9.7 calls' worth, at $0.17 a case
+    against the agent's $0.13.
+  - Two caveats. Its steps follow the agent's instructions and what the ablations found
+    about the logs, and those ablations ran on these test cases, so its design is not
+    independent of them. And RCAEval's incidents are single injected faults, which
+    reward a fixed checklist.
+  - What the agent's freedom buys is the choice of calls. With all the evidence gathered
+    every time, a fixed procedure does as well or better here.
+- **The knowledge tools are worth 0.21 of fault accuracy** (A4 against A5) and nothing of
+  root-cause accuracy. B shows where.
+
+### B. Ablations: one module at a time
+
+Opus 5.5 at medium effort, 117 cases. Each row takes one kind of tool away (`--without`),
+leaving the prompt unchanged.
+
+| Taken away | AC@1 | fine Avg@5 | fault acc | fault acc vs all tools | judge: sound | prior |
+|---|---:|---:|---:|---|---:|---:|
+| Nothing (all seven tools) | 0.98 | 0.96 | 0.82 | – | 0.63 | 0.12 |
+| Metrics (`detect_anomalies`, `query_metrics`) | 0.96 | 0.41 | 0.64 | −0.19 [−0.27, −0.10] | 0.17 | 0.52 |
+| Logs and traces | 0.96 | 0.96 | 0.67 | −0.16 [−0.25, −0.06] | 0.30 | 0.17 |
+| Runbooks (`search_runbooks`) | 1.00 | 0.77 | 0.62 | −0.20 [−0.30, −0.11] | 0.35 | 0.30 |
+| Topology (`get_service_topology`) | 1.00 | 0.96 | 0.90 | +0.07 [+0.01, +0.16] | 0.63 | 0.02 |
+| Both knowledge tools (A4) | 0.98 | 0.78 | 0.61 | −0.21 [−0.30, −0.13] | 0.32 | 0.30 |
+
+Fault accuracy per fault type (15 cases each, 27 code):
+
+| Taken away | cpu | memory | disk | delay | loss | socket | code |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Nothing | 1.00 | 0.87 | 0.93 | 0.93 | 0.87 | 0.93 | 0.74 |
+| Metrics | 0.67 | 0.07 | 0.07 | 0.93 | 0.60 | 0.00 | 0.89 |
+| Logs and traces | 1.00 | 0.93 | 0.93 | 0.87 | 0.87 | 0.93 | 0.44 |
+| Runbooks | 1.00 | 0.67 | 0.93 | 1.00 | 0.07 | 0.13 | 0.63 |
+| Topology | 1.00 | 0.93 | 0.93 | 0.93 | 0.73 | 0.93 | 0.89 |
+
+Root-cause accuracy hardly moves: every row gets 0.96 or more. Each module is worth
+something else, on particular faults:
+- **Metrics name the resource faults.**
+  - Without them the agent names almost no memory, disk or socket fault (1 of 15, 1 of 15,
+    0 of 15). The metric-level score falls from 0.96 to 0.41.
+  - It still finds the service, from the logs and traces.
+  - The judge shows how the answers got made: 30% are right for the wrong reasons, and
+    52% lean on prior knowledge rather than data. On RE1, which has nothing but metrics,
+    the agent would have nothing to go on (not run).
+- **Logs name the code faults.** Code faults fall from 0.74 to 0.44.
+  - On RE3 alone (27 cases), taking the logs away drops fault accuracy from 0.73 to
+    0.48, and taking traces away too drops it to 0.41. So the logs carry most of it.
+- **Runbooks tell look-alike faults apart.**
+  - Without them, packet loss is called delay (loss 0.07), and socket exhaustion CPU
+    (socket 0.13).
+  - Root-cause accuracy stays at 1.00, but sound answers fall from 0.63 to 0.35, and
+    prior knowledge rises from 0.12 to 0.30. Accuracy alone would miss that.
+  - This is the "worth beyond accuracy" an ablation can show: the runbooks change the
+    quality of the reasoning, not whether the service is found.
+- **Topology changes nothing measurable here.**
+  - The +0.07 is within what one run varies (see *Run-to-run variation* below). It comes
+    from RE3, where this run happened to read the logs in 26 of 27 cases and the full
+    run in 24.
+  - The judge's grades are the same as with all tools.
+  - RCAEval's faults show in the faulty service's own telemetry, so the call graph is
+    rarely needed. A system with longer call chains might need it.
+- **Not measured:**
+  - Reflection, since the agent has no such module (C tests a reflection prompt).
+  - Actionability, since the answers carry no remediation: the diagnostic reports of
+    Phase 4 will.
+
+### Runbook search: keywords or embeddings
+
+The roadmap's RAG step is the runbook search: does ChromaDB do better than BM25? With
+the built-in prompt the question can't arise.
+- Every one of Opus v3's 709 `search_runbooks` calls read `fault-types` by name, as the
+  prompt says. So did 383 of Haiku's 384 on dev.
+- A lookup by id gives the same runbook whatever the ranking.
+- So this experiment changes one line of the prompt (`benchmarks/prompts/symptom-search.txt`):
+  the agent describes the root cause's own changes to `search_runbooks` and follows the
+  runbooks it gets back.
+
+It ran with each ranking, on Haiku 5.5, on dev first and then on the 192 test cases.
+
+**The agent's accuracy** (test):
+
+| Runbooks found by | AC@1 | fault acc | vs reading `fault-types` by name |
+|---|---:|---:|---|
+| Name (built-in prompt) | 0.96 | 0.63 | – |
+| Symptoms, BM25 | 0.96 | 0.59 | −0.04 [−0.10, +0.03] |
+| Symptoms, vector | 0.95 | 0.60 | −0.03 [−0.10, +0.03] |
+| Symptoms, hybrid | 0.95 | 0.59 | −0.05 [−0.10, +0.01] |
+
+**The search alone.** `aiops-eval runbooks` replays each run's own queries (about 220 per
+run, lookups by id left out) through all three rankings. It scores where the runbook of
+the case's true fault type lands; the embedding model runs locally, so this costs nothing.
+
+| Ranking | hit@1 | hit@3 | MRR |
+|---|---:|---:|---:|
+| BM25 | 0.24–0.28 | 0.53–0.57 | 0.45–0.47 |
+| Vector (ChromaDB) | 0.36–0.39 | 0.66–0.69 | 0.55–0.56 |
+| Hybrid | 0.30–0.34 | 0.63–0.66 | 0.51–0.54 |
+
+The ranges are over the three runs' sets of queries. Dev gave the same picture.
+- **Embeddings search better.** The vector ranking puts the right runbook first 11–13
+  points more often than BM25: symptoms are paraphrases ("connections pile up"), not the
+  runbooks' keywords. The hybrid ranking sits between the two, since fusing in BM25's
+  ranking pulls it down.
+- **The agent doesn't gain from it.** Searching by symptoms, with any ranking, names the
+  fault type about as well as reading the curated `fault-types` procedure by name, or a
+  little worse.
+  - The agent's query states what it already believes ("CPU saturation: container cpu up
+    strongly…"), so the search mostly confirms the agent's belief rather than correcting
+    it.
+  - Code faults are rarely found (hit@1 0.10–0.24), since the queries seldom mention new
+    errors in the logs. CPU faults are found best: 0.90–0.93 by vector, against 0.33–0.53
+    by BM25.
+  - With ten runbooks, a decision procedure read every time beats retrieval.
+- The Knowledge server keeps BM25 as its default, and the built-in prompt its lookup.
+  The vector ranking is the better choice for free-text queries.
+
+### C. Models and prompt versions
+
+**Models**, on the 192 cases of the model comparison, each with the same prompt, tools,
+cases and tool-call budget (20). The model ids are those the sessions report:
+`claude-opus-5-5`, `claude-sonnet-5-5` and `claude-haiku-5-5`. Claude Code updated itself
+between runs, from 2.1.332 to 2.1.334.
+- Fable 5.2 was asked for, but on this account Claude Code ran Opus 5.5 instead. The
+  session check caught it, so the fourth configuration is Opus 5.5 at high effort.
+- The judge columns are on the 60-case sample (RE2 and RE3).
+
+| Model | AC@1 | AC@3 | MRR | fault acc | fault acc vs Opus medium | judge: sound | hallucinated | s/case | $/case |
+|---|---:|---:|---:|---:|---|---:|---:|---:|---:|
+| Opus 5.5, high | 0.99 | 1.00 | 0.99 | 0.88 | +0.10 [+0.04, +0.16] | 0.75 | 0.05 | 22 | 0.14 |
+| Opus 5.5, medium | 0.97 | 1.00 | 0.98 | 0.79 | – | 0.63 | 0.12 | 19 | 0.12 |
+| Sonnet 5.5, medium | 0.95 | 0.98 | 0.96 | 0.65 | −0.13 [−0.20, −0.05] | 0.22 | 0.25 | 7 | 0.04 |
+| Haiku 5.5, medium | 0.96 | 1.00 | 0.97 | 0.63 | −0.15 [−0.23, −0.08] | 0.50 | 0.22 | 13 | 0.005 |
+
+- **Root cause is level:** the differences are within noise.
+- **High effort helps Opus name the fault type:** +0.10, mostly on RE3's code faults
+  (RE3-SS 0.56 → 0.89, RE3-TT 0.62 → 1.00), for 17% more cost. Its answers are also the
+  soundest, with the fewest hallucinations.
+- **Sonnet is often right for weak reasons:** only 22% of its answers are sound. It makes
+  the fewest calls (2.9 per case), and its evidence is thin.
+
+**Prompt versions**, on Haiku 5.5: it is cheap enough to run each version three times.
+They ran on the 192 test cases after one run on dev, and were not changed in between.
+- **V1** (`benchmarks/prompts/v1-direct.txt`): the task and the answer, no how-to.
+- **V2**, the built-in prompt (`46ff6d35`): how to investigate, evidence first, and the
+  `fault-types` runbook.
+- **V3** (`v3-reflection.txt`): V2 plus a check before answering. It names the strongest
+  other candidate and what rules it out, looks for evidence against the first choice, and
+  checks every claim against the tool outputs.
+- **V4** (`v4-cited.txt`): V3, with the evidence as numbered claims, each citing the tool
+  calls it comes from (`[call 3]`).
+
+AC@1 and fault acc are the mean [lowest, highest] over three runs. The difference from
+V2, and the judge's grades, are from each version's first run.
+
+| Version | AC@1 | fault acc | fault acc vs V2 | judge: sound | hallucinated | s/case |
+|---|---:|---:|---|---:|---:|---:|
+| V1 direct | 0.96 [0.96, 0.97] | 0.54 [0.52, 0.56] | −0.10 [−0.15, −0.04] | 0.43 | 0.32 | 13 |
+| V2 evidence first | 0.96 [0.96, 0.98] | 0.63 [0.63, 0.64] | – | 0.50 | 0.22 | 13 |
+| V3 + reflection | 0.96 [0.95, 0.97] | 0.63 [0.62, 0.65] | +0.00 [−0.05, +0.05] | 0.53 | 0.27 | 15 |
+| V4 + cited claims | 0.96 [0.95, 0.97] | 0.62 [0.61, 0.63] | −0.01 [−0.07, +0.05] | 0.55 | 0.30 | 18 |
+
+- **Telling the agent how to investigate is worth 0.10 of fault accuracy** (V1 → V2), in
+  all three runs. The judge finds fewer hallucinations too. Dev gave the same order
+  (0.51, 0.63, 0.62, 0.65).
+- **Reflection and citations change what the agent does, not its results.**
+  - On dev, V3 weighed and dismissed an alternative in 102 of 192 answers, against 60 for
+    V2. V4 wrote cited claims in 188 of 192.
+  - Neither moves accuracy outside ±0.05, and the judge's grades stay within the ±0.12 of
+    a 60-case sample.
+  - V4's citations did not lower the hallucination rate. Its evidence is 60% longer, so
+    there are more claims for one to be contradicted.
+  - Both cost time: 15 and 18 s a case, against 13.
+
+**Run-to-run variation.**
+- Each version's three runs agree within 0.03 on every mean score.
+- Case by case, though, two runs of the same prompt disagree on the fault type in 7–18%
+  of the cases.
+- On RE3's 27 cases, fault accuracy moved by up to 0.11 between identical runs (V1: 0.30,
+  0.33, 0.41; V3: 0.33, 0.44, 0.33).
+- The bootstrap intervals cover the choice of cases, not this. So a difference that rests
+  on a few RE3 cases of a single run, such as the topology ablation's +0.07, is not
+  evidence.
+
+### Caveats and cost
+
+- **Each Opus configuration ran once.** Haiku's repeats suggest means move by up to 0.03
+  between runs, and single cases far more.
+- **The judge's grades are on 60 cases per row**, so their intervals are about ±0.12.
+  The judge was checked against perturbations and a second judge, not yet against people
+  (see *LLM-as-a-judge*).
+- **RE1 is not in A and B**, since it has metrics only.
+- **Cost.** The study took 635 Opus cases ($97), 4,198 Haiku cases ($20) and 624
+  judgments ($40): about $157 at API prices (Claude Code's estimates), all within the
+  plan's limits. The 5-hour limit stopped the work four times, and the batches waited
+  each one out.
 
 ## Dashboard
 

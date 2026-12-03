@@ -36,9 +36,9 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 BATCHES_DIR = "batches"
-RUN_KEYS = {"method", "name", "model", "effort", "without", "split", "per_group", "limit",
-            "datasets", "cases", "jobs", "prompt", "agent_version", "max_tool_calls", "timeout",
-            "retries"}
+RUN_KEYS = {"method", "name", "model", "effort", "without", "split", "per_group", "per_fault",
+            "limit", "datasets", "cases", "jobs", "prompt", "agent_version", "max_tool_calls",
+            "timeout", "retries", "runbook_ranking"}
 BATCH_KEYS = {"retries", "max_wait_hours", "fallback_wait_minutes", "ingest"}
 WAIT_MARGIN_S = 120  # after the reset time, before resuming
 RESET = re.compile(r"resets\s+(\d{1,2})(?::(\d{2}))?\s*([ap]m)\s*\(([^)]+)\)", re.I)
@@ -102,11 +102,12 @@ def run_args(run: dict[str, Any]) -> argparse.Namespace:
         method=run.get("method", "agent"), name=run.get("name"),
         model=run.get("model", DEFAULT_MODEL), effort=run.get("effort", "medium"),
         without=run.get("without") or None, split=run.get("split", "all"),
-        per_group=run.get("per_group"), limit=run.get("limit"),
+        per_group=run.get("per_group"), per_fault=run.get("per_fault"), limit=run.get("limit"),
         dataset=run.get("datasets"), case=run.get("cases"), jobs=run.get("jobs", 1),
         prompt=run.get("prompt"), agent_version=run.get("agent_version"),
         max_tool_calls=run.get("max_tool_calls"), timeout=run.get("timeout"),
-        retries=run.get("retries", 0), fresh=False, by_fault=False)
+        retries=run.get("retries", 0), runbook_ranking=run.get("runbook_ranking"),
+        fresh=False, by_fault=False)
 
 
 def seconds_until_reset(message: str, now: datetime | None = None) -> float | None:
