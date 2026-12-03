@@ -7,6 +7,7 @@
     aiops-eval batch benchmarks/model-comparison.toml --dry-run   # a plan of runs
     aiops-eval judge agent-opus-5-5-medium-v3 --split test --per-group 1   # LLM-as-a-judge
     aiops-eval report agent-opus-5-5-medium-v4 --case TT-270e8011 --grade  # incident reports
+    aiops-eval failures agent-opus-5-5-medium-v4 anomaly --split test   # where runs go wrong
     aiops-eval mlflow                                   # sync every run into MLflow
 
 A run lives in <data dir>/runs/<name>/ (name: --name, default the method):
@@ -165,6 +166,19 @@ def main(argv: list[str] | None = None) -> int:
                          help="also show 95%% bootstrap intervals, and each run's difference from "
                               "the first run")
 
+    failures = sub.add_parser("failures", help="where runs go wrong, and why: outcomes, misses "
+                                               "against the topology, fault-type confusions")
+    failures.add_argument("runs", nargs="+", metavar="RUN",
+                          help="run names; A+B joins two runs, B's cases replacing A's")
+    _selection_args(failures)
+    failures.add_argument("--judge", default="judge-sonnet-5-5-medium",
+                          help="whose judgments break down the right answers (default: "
+                               "%(default)s; shown for runs it judged)")
+    failures.add_argument("--csv", type=Path, metavar="PATH",
+                          help="also write every case's row, with its run, to PATH")
+    failures.add_argument("--show", type=int, default=10, metavar="N",
+                          help="list at most N of the cases every run misses (default: 10)")
+
     mlflow = sub.add_parser("mlflow", help="sync the recorded runs into MLflow (needs the mlops "
                                            "extra)")
     mlflow.add_argument("runs", nargs="*", metavar="RUN",
@@ -180,10 +194,100 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return {"run": _run, "score": _score, "compare": _compare, "batch": _batch,
                 "judge": _judge, "runbooks": _runbooks, "report": _reports,
-                "mlflow": _mlflow}[args.command](args, layout, runs_dir)
+                "failures": _failures, "mlflow": _mlflow}[args.command](args, layout, runs_dir)
     except (FileNotFoundError, KeyError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
+
+
+def _failures(args, layout: DataLayout, runs_dir: Path) -> int:
+    """Where each run goes wrong, on the selected cases that every run has predicted."""
+    from aiops.data.dataset import public_case_id
+    from aiops.evaluation.failures import (MISSES, OUTCOMES, RELATIONS, confusion,
+                                           failure_table, hard_cases)
+    from aiops.evaluation.judge import VERDICTS, load_joined_judgments
+
+    runs = {name: load_run(runs_dir, name) for name in dict.fromkeys(args.runs)}
+    chosen = _selected(args, layout, _run_datasets(args.dataset, list(runs.values())))
+    wanted = {case_id for ids in chosen.values() for case_id in ids}
+    common = wanted.intersection(*(set(p["case_id"]) for p in runs.values()))
+    if not common:
+        print("no selected case is in every run")
+        return 1
+    print(f"{len(common)} cases ({args.split} split), the ones every run has; shares are of "
+          "all these cases, pooled over datasets\n")
+    tables = {name: failure_table(p[p["case_id"].isin(common)].reset_index(drop=True), layout)
+              for name, p in runs.items()}
+
+    def share(mask) -> float:
+        return float(mask.mean()) if len(mask) else math.nan
+
+    print("outcome of each case")
+    print(_table(pd.DataFrame([{"run": n, "cases": len(t), **{o: share(t["outcome"] == o)
+                                                               for o in OUTCOMES}}
+                               for n, t in tables.items()]), ["run", "cases"], OUTCOMES))
+
+    print("\nroot cause missed: what was ranked first instead (shares of the misses), and "
+          "whether the evidence names the true root cause")
+    rows = []
+    for name, t in tables.items():
+        misses = t[t["outcome"].isin(MISSES)]
+        named = misses["mentioned"].dropna()
+        rows.append({"run": name, "misses": len(misses),
+                     **{r: share(misses["relation"] == r) for r in RELATIONS},
+                     "evidence names it": share(named.astype(bool)) if len(named) else math.nan})
+    print(_table(pd.DataFrame(rows), ["run", "misses"], RELATIONS + ["evidence names it"]))
+
+    for name, t in tables.items():
+        if t["fault_named"].isna().all():
+            continue  # a method that names no fault type
+        right_cause = t[t["outcome"].isin(["right", "wrong fault type"])]
+        print(f"\n{name}: fault type, on the {len(right_cause)} cases with the right root cause")
+        rows = []
+        for fault, g in right_cause.groupby("fault_type"):
+            wrong = g[g["outcome"] == "wrong fault type"]
+            named = wrong["fault_named"].value_counts()
+            no_logs = int((wrong["read_logs"] == False).sum())  # noqa: E712
+            rows.append({"true type": fault, "cases": len(g), "wrong": len(wrong),
+                         "signal missing": int((wrong["signal"] == "missing").sum()),
+                         "no logs read": no_logs if fault == "code" else "-",
+                         "named instead": ", ".join(f"{k} {v}" for k, v in named.items()) or "-"})
+        print(_table(pd.DataFrame(rows), ["true type", "cases", "wrong", "signal missing",
+                                          "no logs read", "named instead"], []))
+        print("  (signal: the root cause's own series of that kind, latency-50/90 for delay "
+              "and loss, logs for code)")
+        print(confusion(t).to_string())
+
+    rows = []
+    for name, t in tables.items():
+        judged = load_joined_judgments(runs_dir, name, args.judge)
+        judged = judged[judged["error"].isna() & judged["case_id"].isin(common)]
+        right = judged[judged["verdict"] != "wrong_answer"]
+        wrong = right[right["verdict"] == VERDICTS[2]]
+        if len(right):
+            rows.append({"run": name, "judged right": len(right),
+                         **{v: share(right["verdict"] == v) for v in VERDICTS[:3]},
+                         "of those: prior": share(wrong["relies_on_prior"] == True),  # noqa: E712
+                         "contradicted": share(wrong["contradicted"] > 0),
+                         "mechanism misses": share(wrong["mechanism"] == "misses")})
+    if rows:
+        print(f"\nright answers, by {args.judge} (the cases it judged); then the reasons "
+              "behind right for the wrong reasons")
+        print(_table(pd.DataFrame(rows), ["run", "judged right"],
+                     VERDICTS[:3] + ["of those: prior", "contradicted", "mechanism misses"]))
+
+    if len(tables) > 1:
+        hard = hard_cases(tables)
+        print(f"\nroot cause missed by every run: {len(hard)} cases"
+              + (f" (the first {args.show})" if len(hard) > args.show else ""))
+        if len(hard):
+            hard = hard.head(args.show).assign(case_id=lambda f: f["case_id"].map(public_case_id))
+            print(hard.to_string(index=False))
+    if args.csv:
+        frame = pd.concat([t.assign(run=n) for n, t in tables.items()], ignore_index=True)
+        frame.to_csv(args.csv, index=False)
+        print(f"\n{len(frame)} rows -> {args.csv}")
+    return 0
 
 
 def _mlflow(args, layout: DataLayout, runs_dir: Path) -> int:

@@ -307,6 +307,27 @@ def load_judgments(run_dir: Path, judge: str) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=JUDGMENT_COLUMNS)
 
 
+def answer_sources(runs_dir: Path, name: str) -> dict[str, Path]:
+    """For a run, or ``A+B`` joined runs (B's cases over A's): each case's run directory."""
+    source: dict[str, Path] = {}
+    for part in name.split("+"):
+        source.update(dict.fromkeys(load_predictions(Path(runs_dir) / part)["case_id"],
+                                    Path(runs_dir) / part))
+    return source
+
+
+def load_joined_judgments(runs_dir: Path, name: str, judge: str) -> pd.DataFrame:
+    """A run's judgments by ``judge``; for joined runs, each case's from the part its answer
+    comes from (empty, with the columns, when there are none)."""
+    source = answer_sources(runs_dir, name)
+    frames = [j[j["case_id"].map(source.get) == part]
+              for part in dict.fromkeys(source.values())
+              if (part / JUDGMENTS_DIR / judge / "predictions.jsonl").is_file()
+              for j in [load_judgments(part, judge)]]
+    return (pd.concat(frames, ignore_index=True) if frames
+            else pd.DataFrame(columns=JUDGMENT_COLUMNS))
+
+
 def summarize_judgments(judgments: pd.DataFrame, selected: int) -> dict[str, Any]:
     """A judge's results over the ``selected`` cases of a run. Shares are of the selected
     cases, so a case that couldn't be judged (the agent failed on it) counts against."""

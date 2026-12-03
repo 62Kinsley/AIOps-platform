@@ -50,6 +50,7 @@ uv run aiops-data distractors --to ~/aiops-data/distractors --split test --per-g
 uv run aiops-monitoring-server            # MCP servers (stdio); see Phase 2 below
 uv run aiops-knowledge-server
 uv run aiops-eval run anomaly             # score the no-LLM baseline on every case
+uv run aiops-eval failures anomaly --split test   # where a run goes wrong, and why
 uv run aiops-eval mlflow                  # sync the runs into MLflow (--extra mlops)
 uv run pytest
 ```
@@ -1372,6 +1373,92 @@ tool.
   - Plain contradictions are caught. Finer ones, such as a number read off the wrong
     series, slip past one checker or the other.
 
+## Failure analysis
+
+The scores say how often a method is wrong. `aiops-eval failures` says where it goes wrong,
+and why. The code is in `src/aiops/evaluation/failures.py`. It is evaluator-side: it reads
+the labels, and the cases' data to see which signals were recorded.
+
+**Each case gets one outcome:**
+
+| Outcome | Meaning |
+|---|---|
+| `no answer` | The session failed (an error, a usage limit). |
+| `near miss` | The true root cause is ranked second or third. |
+| `far miss` | It is ranked lower. |
+| `not named` | It is not in the ranking. |
+| `wrong fault type` | The root cause is right, the fault type is not. |
+| `right` | The root cause is right, and the fault type too when the method names one. |
+
+**What lies behind the outcome:**
+- **A missed root cause.** How the service ranked first relates to the true one in the
+  topology:
+  - a *caller*, which shows the fault as a symptom: the cause mistaken for its effect;
+  - a *dependency* of the root cause;
+  - or *unrelated*.
+
+  It also records whether the answer's evidence names the true root cause.
+- **A wrong fault type.** It records the pair (true type, type named), and whether the
+  case holds the signal that tells the true type. That signal is the root cause's own
+  `cpu`, `mem`, `diskio` or `socket` series, its `latency-50` and `latency-90` for delay
+  and loss, and logs for a code fault. It also records whether the agent read any logs.
+- **Right for the wrong reasons**, when a judge graded the run, and why: relies on prior,
+  contradicted claims, mechanism misses.
+
+```bash
+uv run aiops-eval failures agent-opus-5-5-medium-v3+agent-opus-5-5-medium-v4 \
+    agent-sonnet-5-5-medium-v3+agent-sonnet-5-5-medium-v4 agent-haiku-5-5-medium-v4 \
+    anomaly cpu --split test --per-group 1 --csv failures.csv
+```
+
+**Results** on the 192 test cases of the model comparison. Shares are pooled over the
+datasets, not means over them. A baseline names no fault type, so its `right` counts the
+root cause alone.
+
+| Method | right | wrong fault type | near miss | far miss | not named |
+|---|---:|---:|---:|---:|---:|
+| Opus 5.5 | 0.80 | 0.18 | 0.02 | 0.00 | 0.01 |
+| Sonnet 5.5 | 0.72 | 0.24 | 0.02 | 0.00 | 0.02 |
+| Haiku 5.5 | 0.71 | 0.26 | 0.03 | 0.00 | 0.01 |
+| `anomaly` | 0.82 | – | 0.15 | 0.04 | 0.00 |
+| `cpu` | 0.62 | – | 0.14 | 0.18 | 0.06 |
+
+- **The agents' errors are in the fault type, not the service.** They miss the root cause
+  in 2–4% of the cases, and name the wrong fault type in 18–26%.
+- **Many fault-type errors can't be fixed from the data.**
+  - RE1 records no disk series, and a disk stressor shows up as a CPU rise.
+  - Opus named all 15 RE1 disk faults CPU; Sonnet and Haiku named 14 of them CPU.
+  - That is 15 of Opus's 34 fault-type errors. Without them, its fault type is right in
+    89% of the cases with the right root cause, instead of 82%.
+  - No model or prompt can tell these apart. The honest answer would be "cpu or disk".
+- **Loss read as delay is the commonest reasoning error.**
+  - Each model named 7–10 loss faults as delay.
+  - In every one of these cases, the root cause's latency-50 and latency-90 series were
+    recorded, and the runbook's p90/p50 rule tells the two apart.
+- **On code faults, the weaker models don't read the logs.**
+
+  | Model | Code faults named wrong | Of those, no logs read |
+  |---|---:|---:|
+  | Sonnet | 14 of 24 | 12 |
+  | Haiku | 16 of 25 | 5 |
+  | Opus | 6 of 26 | 2 |
+
+- **When an agent misses the root cause, it has seen it.**
+  - Opus missed 4. In 3 of them it ranked a caller first, the symptom over its cause.
+  - All 4 answers name the true root cause in their evidence.
+  - Of the `anomaly` baseline's 35 misses, 51% rank a caller first, 11% a dependency, and
+    37% an unrelated service.
+- **RE1, with metrics only, holds half of the agents' errors** (51%).
+- **Two cases defeat every method.** Both are RE1 loss faults:
+  - OB-4fa7411c, productcatalogservice;
+  - SS-49749367, payment, where four of the five rank its caller orders first.
+- **Right for the wrong reasons is mostly the wrong fault type.** The judge found the
+  mechanism missing in 94–100% of these answers (Opus and Sonnet; it judged only RE3 of
+  Haiku's v4).
+
+`aiops-eval mlflow` logs each run's shares as `failures/...` metrics and attaches its
+`failures.csv`.
+
 ## Experiment tracking
 
 Every run is already recorded in its directory: `run.json` holds the method and its
@@ -1398,7 +1485,10 @@ uv run mlflow ui --backend-store-uri sqlite:///$HOME/aiops-data/mlflow/mlflow.db
   - Per dataset (`RE2-OB/AC_1`, ...).
   - Each judge's shares, when the run was judged (`judge-sonnet-5-5-medium/hallucinated`,
     ...), and each reporter's grades (`report-sonnet-5-5-medium/actionability`, ...).
-- **Artifacts:** `run.json`, `scores.json` and `case_scores.csv`.
+  - Where the run goes wrong (`failures/near_miss`, `failures/wrong_fault_type`, ...; see
+    *Failure analysis*).
+- **Artifacts:** `run.json`, `scores.json`, `case_scores.csv`, and `failures.csv`, the
+  outcome of each case.
 - **Tags:** the run's name (`aiops.run`), and a fingerprint of the files it was made from.
 
 **How syncing works**
@@ -1406,8 +1496,8 @@ uv run mlflow ui --backend-store-uri sqlite:///$HOME/aiops-data/mlflow/mlflow.db
   (`<data>/mlflow/mlflow.db`, artifacts next to it). `--tracking-uri` or
   `$MLFLOW_TRACKING_URI` point elsewhere.
 - **Syncing again** skips every run whose files are unchanged, and replaces a changed one
-  rather than adding a second copy.
-- **Speed.** All 48 runs take 8 seconds and 7.5 MB.
+  rather than adding a second copy. A replaced run's local artifacts are removed.
+- **Speed.** All 48 runs take about 7 seconds and 10 MB.
 - **Isolation.** It is evaluator-side code, since the scores read the labels.
 - **Joined runs.** `A+B` joins runs as `compare` does, B's cases replacing A's. A case's
   judgments and grades come from the part its answer comes from.

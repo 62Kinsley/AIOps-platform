@@ -1,6 +1,7 @@
 """Experiment tracking: syncing the recorded runs into MLflow."""
 
 import json
+import os
 
 import pytest
 
@@ -65,16 +66,22 @@ def test_syncing_runs_into_mlflow(incident_layout, tmp_path, capsys):
     assert sum(v for k, v in a.data.metrics.items() if k.endswith("/cases")) == len(a_cases)
     assert a.data.metrics["judge-x/right_for_weak_reasons"] == 1.0
     assert {f.path for f in client.list_artifacts(a.info.run_id)} == {
-        "run.json", "scores.json", "case_scores.csv"}
+        "run.json", "scores.json", "case_scores.csv", "failures.csv"}
+    # where it went wrong: shares of the outcomes, which add up to 1
+    outcomes = ["no_answer", "near_miss", "far_miss", "not_named", "wrong_fault_type", "right"]
+    assert sum(a.data.metrics[f"failures/{o}"] for o in outcomes) == pytest.approx(1.0)
+    assert a.data.metrics["failures/right"] == pytest.approx(summary["AC@1"])  # one dataset
 
     # unchanged files: nothing to do; a changed run is replaced, not duplicated
     assert cli.main(sync) == 0
     assert "2 unchanged" in capsys.readouterr().out
     meta = json.loads((runs / "a" / "run.json").read_text())
     (runs / "a" / "run.json").write_text(json.dumps({**meta, "updated": "2026-12-03T10:00:00+00:00"}))
+    first = a.info.artifact_uri.removeprefix("file://")
     assert cli.main(sync + ["a", "c"]) == 0
     out = capsys.readouterr().out
     assert "a: replaced" in out and "c: unchanged" in out
+    assert not os.path.exists(first)  # the replaced run's files are gone
     assert sum(r.data.tags[RUN_TAG] == "a" for r in client.search_runs(
         [client.get_experiment_by_name("aiops-rca").experiment_id])) == 1
 
@@ -84,4 +91,4 @@ def test_syncing_runs_into_mlflow(incident_layout, tmp_path, capsys):
     assert joined.data.tags["aiops.joined"] == "true" and joined.data.metrics["cases"] == len(a_cases)
     assert joined.data.metrics["judge-x/right_for_right_reasons"] == pytest.approx(
         len(c_cases) / len(a_cases))
-    assert not client.list_artifacts(joined.info.run_id)
+    assert [f.path for f in client.list_artifacts(joined.info.run_id)] == ["failures.csv"]
