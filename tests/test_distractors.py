@@ -86,20 +86,33 @@ def test_a_distractor_data_directory(incident_layout, planted_case_id, tmp_path)
     assert not list((out / "blind").rglob(DISTRACTORS_FILE))
     # the originals are untouched, and unchanged files are links to them
     assert {p: _digest(p) for p in source.root.rglob("*.parquet")} == originals
-    d = planted[planted_case_id]
-    changed = "logs.parquet" if d.kind == "error-logs" else "metrics.parquet"
-    unchanged = "traces.parquet"
     case_dir = out / "blind" / "RE2-OB" / "cases" / planted_case_id
-    assert (case_dir / unchanged).stat().st_nlink >= 2
-    assert _digest(case_dir / changed) != _digest(source.root / "cases" / planted_case_id / changed)
-    # the tools see the distractor in the copy
-    monitoring = MonitoringService(layout)
-    if d.column:
-        found = monitoring.detect_anomalies(planted_case_id, service=d.service)["anomalies"]
-        assert any(row["metric"] == d.column.split("_", 1)[1] and row["score"] >= 3 for row in found)
-    else:
-        logs = monitoring.search_logs(planted_case_id, service=d.service)
-        assert logs["lines"]["after_alert"] > 0
+    assert (case_dir / "traces.parquet").stat().st_nlink >= 2  # a distractor never changes traces
+    # where a distractor falls inside the data, its file changed and the tools see more than in
+    # the original. (Case ids, and so what is planted, change with every build of the test data,
+    # whose window is short: an onset can come after the data ends.)
+    copy_tools, original_tools = MonitoringService(layout), MonitoringService(incident_layout)
+    total = lambda out: sum(v for v in out["series"][0]["values"] if v is not None)
+    checked = 0
+    for case_id, p in planted.items():
+        dataset = case_id.rsplit("-", 1)[0]
+        case = BlindDataset.open(dataset, layout)[case_id]
+        if case.inject_time + p.onset_s >= case.time_range[1]:
+            continue  # it starts after the data ends
+        changed = "metrics.parquet" if p.column else "logs.parquet"
+        original = BlindDataset.open(dataset, incident_layout)[case_id]
+        assert _digest(case.path / changed) != _digest(original.path / changed), (case_id, p)
+        if p.column:
+            ask = dict(service=p.service, metric=p.column.split("_", 1)[1])
+            seen, before = (tools.query_metrics(case_id, **ask) for tools in
+                            (copy_tools, original_tools))
+            assert total(seen) > total(before), (case_id, p)
+        else:
+            seen, before = (tools.search_logs(case_id, service=p.service)["lines"]["after_alert"]
+                            for tools in (copy_tools, original_tools))
+            assert seen > before, (case_id, p)
+        checked += 1
+    assert checked >= 3
     with pytest.raises(ValueError, match="another data directory"):
         build(incident_layout, incident_layout.root, cases)
 

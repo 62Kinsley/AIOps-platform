@@ -396,8 +396,9 @@ JUDGE_COLUMNS = {"selected": "selected", "judged": "judged",
 def _judge(args, layout: DataLayout, runs_dir: Path) -> int:
     """Judge the selected answers of each run, then print what the judge found."""
     from aiops.evaluation.judge import (ANNOTATIONS_DIR, JUDGMENTS_DIR, SAMPLE_FILE, Judge,
-                                        annotation_sample, cohen_kappa, human_agreement,
-                                        load_annotations, load_judgments, summarize_judgments)
+                                        agreement_by_run, agreement_intervals, annotation_sample,
+                                        cohen_kappa, human_agreement, load_annotations,
+                                        load_judgments, summarize_judgments)
 
     judge_name = (f"judge-{args.judge_model.removeprefix('claude-')}"
                   + (f"-{args.judge_effort}" if args.judge_effort else ""))
@@ -426,16 +427,43 @@ def _judge(args, layout: DataLayout, runs_dir: Path) -> int:
         if not result["answers"]:
             print(f"no answer both judged by {judge_name} and annotated in {path}")
             return 1
-        print(f"{judge_name} against {args.human}, {result['answers']} answers:")
+        sample_path = runs_dir / ANNOTATIONS_DIR / SAMPLE_FILE
+        if sample_path.is_file():
+            sample = json.loads(sample_path.read_text())["cases"]
+            done = set(zip(human["run"], human["case_id"]))
+            missing = sum((c["run"], c["case_id"]) not in done for c in sample)
+            if missing:
+                print(f"note: {missing} of the sample's {len(sample)} answers are not annotated yet")
+        pairs = result["pairs"]
+        intervals = agreement_intervals(pairs)
+        print(f"{judge_name} against {args.human}, {result['answers']} answers "
+              "(95% intervals, resampling the answers):")
         for key in ("verdict", "sound", "evidence"):
-            print(f"  {key}: same in {result[key + ' agreement']:.0%}, "
-                  f"Cohen's kappa {result[key + ' kappa']:.2f}")
+            line = (f"  {key}: same in {result[key + ' agreement']:.0%}, "
+                    f"Cohen's kappa {result[key + ' kappa']:.2f}")
+            if key + " kappa" in intervals:
+                (alo, ahi), (klo, khi) = intervals[key + " agreement"], intervals[key + " kappa"]
+                line += f" (agreement [{alo:.0%}, {ahi:.0%}], kappa [{klo:.2f}, {khi:.2f}])"
+            print(line)
         print(f"  hallucinations: the judge caught {result['hallucination recall']:.0%} of those "
               f"the annotator found; {result['hallucination precision']:.0%} of the judge's were "
               "confirmed")
-        pairs = result["pairs"]
         print(pd.crosstab(pairs["verdict_judge"].rename("judge"),
                           pairs["verdict_human"].rename(args.human)).to_string())
+        print("\nper run: the share each called right for the right reasons")
+        print(agreement_by_run(pairs).to_string(index=False, float_format=lambda x: f"{x:.2f}"))
+        differ = pairs[pairs["verdict_judge"] != pairs["verdict_human"]]
+        if len(differ):
+            from aiops.data.dataset import public_case_id
+
+            print(f"\nwhere the verdicts differ ({len(differ)}):")
+            for row in differ.sort_values(["run", "case_id"]).to_dict("records"):
+                print(f"- {public_case_id(row['case_id'])} ({row['run']}): judge "
+                      f"{row['verdict_judge']}, {args.human} {row['verdict_human']}")
+                if isinstance(row.get("notes"), str) and row["notes"].strip():
+                    print(f"    {args.human}: {row['notes'].strip()}")
+                if isinstance(row.get("rationale"), str):
+                    print(f"    judge: {row['rationale']}")
         return 0
     if args.agreement:
         for name in args.runs:

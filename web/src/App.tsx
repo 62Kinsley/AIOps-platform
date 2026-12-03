@@ -60,7 +60,7 @@ export function App() {
           <Route path="/cases/:caseId" element={<CaseReplay />} />
           <Route path="/live" element={<Live />} />
           <Route path="/annotate" element={<Annotate />} />
-          <Route path="/annotate/:run/:caseId" element={<Annotate />} />
+          <Route path="/annotate/:n" element={<Annotate />} />
           <Route path="*" element={<div className="card empty">No such page.</div>} />
         </Routes>
       </main>

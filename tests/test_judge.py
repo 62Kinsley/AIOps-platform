@@ -9,8 +9,9 @@ import pytest
 
 from aiops.data.ground_truth import load_labels
 from aiops.evaluation import cli
-from aiops.evaluation.judge import (JUDGE_VERSION, annotation_sample, cohen_kappa,
-                                    evidence_class, human_agreement, load_judgments, render,
+from aiops.evaluation.judge import (JUDGE_VERSION, agreement_by_run, agreement_intervals,
+                                    annotation_sample, cohen_kappa, evidence_class,
+                                    human_agreement, load_judgments, render,
                                     summarize_judgments, tamper_numbers)
 from aiops.evaluation.scoring import fault_type
 
@@ -182,6 +183,16 @@ def test_judging_a_run_from_the_command_line(incident_layout, judged_run, tmp_pa
     assert cli.main(base + ["judge", "agent-x", "--human", "alice"]) == 0
     out = capsys.readouterr().out
     assert "against alice, 4 answers" in out and "verdict: same in 100%" in out
+    assert "per run:" in out and "not annotated yet" not in out and "differ" not in out
+    # an answer left out, and one graded otherwise: noted and listed
+    other = {**notes[0], "verdict": "wrong_answer" if notes[0]["verdict"] != "wrong_answer"
+             else "right_for_weak_reasons", "notes": "the onset is wrong"}
+    (run_dir.parent / "annotations" / "alice.jsonl").write_text(
+        "\n".join(json.dumps(n) for n in [other, *notes[1:3]]) + "\n")
+    assert cli.main(base + ["judge", "agent-x", "--human", "alice"]) == 0
+    out = capsys.readouterr().out
+    assert "1 of the sample's 4 answers are not annotated yet" in out
+    assert "where the verdicts differ (1):" in out and "alice: the onset is wrong" in out
     assert fingerprint() == before
 
 
@@ -273,6 +284,14 @@ def test_the_judge_against_people():
     # the judge called b and e hallucinated; people found only b hallucinated
     assert result["hallucination recall"] == 1.0 and result["hallucination precision"] == 0.5
     assert human_agreement(judged, human.assign(run="other"))["answers"] == 0
+    intervals = agreement_intervals(result["pairs"], samples=200)
+    lo, hi = intervals["verdict agreement"]
+    assert 0 <= lo <= 4 / 5 <= hi <= 1 and set(intervals) == {
+        "verdict agreement", "verdict kappa", "sound agreement", "sound kappa"}
+    by_run = agreement_by_run(result["pairs"]).set_index("run")
+    assert by_run.loc["r", "answers"] == 5 and by_run.loc["r", "same verdict"] == pytest.approx(0.8)
+    assert by_run.loc["r", "sound, judge"] == pytest.approx(0.4)
+    assert by_run.loc["r", "sound, annotator"] == pytest.approx(0.2)
 
 
 def test_judgments_before_the_first_one(tmp_path):

@@ -411,6 +411,40 @@ def human_agreement(judged: pd.DataFrame, human: pd.DataFrame) -> dict[str, Any]
     }
 
 
+def agreement_intervals(pairs: pd.DataFrame, *, samples: int = 2000, level: float = 0.95,
+                        seed: int = 0) -> dict[str, tuple[float, float]]:
+    """Percentile intervals of the verdict's and sound-or-not's agreement and kappa,
+    resampling the answers (``pairs`` from :func:`human_agreement`)."""
+    import numpy as np
+
+    judge, human = pairs["verdict_judge"].to_numpy(), pairs["verdict_human"].to_numpy()
+    rng = np.random.default_rng(seed)
+    draws = rng.integers(0, len(pairs), size=(samples, len(pairs)))
+    values: dict[str, list[float]] = {k: [] for k in ("verdict agreement", "verdict kappa",
+                                                      "sound agreement", "sound kappa")}
+    for d in draws:
+        a, b = judge[d], human[d]
+        for key, (x, y) in (("verdict", (a, b)),
+                            ("sound", (a == VERDICTS[0], b == VERDICTS[0]))):
+            values[f"{key} agreement"].append(float(np.mean(x == y)))
+            values[f"{key} kappa"].append(cohen_kappa(list(map(str, x)), list(map(str, y))))
+    tail = (1 - level) / 2 * 100
+    return {k: (float(np.nanpercentile(v, tail)), float(np.nanpercentile(v, 100 - tail)))
+            for k, v in values.items()}
+
+
+def agreement_by_run(pairs: pd.DataFrame) -> pd.DataFrame:
+    """Per run: the answers, the share each rater called right for the right reasons, and
+    the share with the same verdict."""
+    sound = VERDICTS[0]
+    rows = [{"run": run, "answers": len(g),
+             "sound, judge": float((g["verdict_judge"] == sound).mean()),
+             "sound, annotator": float((g["verdict_human"] == sound).mean()),
+             "same verdict": float((g["verdict_judge"] == g["verdict_human"]).mean())}
+            for run, g in pairs.groupby("run", sort=True)]
+    return pd.DataFrame(rows)
+
+
 def cohen_kappa(a: Iterable[str], b: Iterable[str]) -> float:
     """Agreement of two raters on the same items, beyond chance: (p_o - p_e) / (1 - p_e)."""
     a, b = list(a), list(b)

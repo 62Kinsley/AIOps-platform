@@ -816,6 +816,9 @@ The evidence, by class:
 | Sonnet 5.5 | 27% | 32% | 41% | 4.5% | 7.3% |
 | Haiku 5.5 | 31% | 15% | 54% | 4.5% | 3.1% |
 
+These are the judge's counts. A person found more contradictions (*Against a person*,
+below), so they are a floor.
+
 - **Haiku's answers hallucinate the most.** Its verdicts look almost as good as Opus's, yet
   31% of its answers state something the data contradicts. Most of those are minor claims
   under a sound conclusion. Sonnet's problem is the other kind: claims that the data never
@@ -825,7 +828,8 @@ The evidence, by class:
   right as Haiku's (AC@1 0.95 and 0.96). But 59% of its answers are right and weakly
   argued, against 34% for Opus. It makes the fewest calls (2.9 per case, Haiku 7.2), so
   its evidence rarely rules out the alternatives. The scores put Sonnet and Haiku level;
-  the judge shows how they differ.
+  the judge shows how they differ. A person's grades of a small sample don't confirm this
+  (*Against a person*, below).
 - **Most unsupported claims are real.** Three kinds come up:
   - architecture stated without looking it up, such as "checkoutservice does not call
     adservice", the claim behind RE1-OB's adservice misses;
@@ -865,14 +869,56 @@ The evidence, by class:
     verdict, and an evidence class.
   - Grades go to `runs/annotations/<name>.jsonl`.
   - `aiops-eval judge RUN ... --human <name>` then gives the judge's agreement with that
-    person: verdict, sound or not, evidence class (with Cohen's kappa), and how many of the
-    hallucinations the person found the judge caught.
-  - **Pending: the sample has not been graded yet.**
+    person: verdict, sound or not, evidence class (with Cohen's kappa and 95% intervals), and
+    how many of the hallucinations the person found the judge caught. It also gives each
+    run's share right for the right reasons, by the judge and by the person, and lists the
+    answers where their verdicts differ.
+- **Against a person.** One person, the project's author, graded all 39 answers with the
+  rubric. They could not see the judge's verdicts or which model answered. Intervals are 95%,
+  resampling the answers.
+
+  | Judge against the person | Same | Cohen's kappa |
+  |---|---:|---:|
+  | Verdict (4 classes) | 64% [49%, 79%] | 0.51 [0.30, 0.69] |
+  | Right for the right reasons, or not | 82% [69%, 92%] | 0.64 [0.39, 0.85] |
+  | Evidence class | 36% | 0.11 |
+
+  - **Wrong answers: full agreement** (6 of 6).
+  - **Sound or not: fair agreement.** The finer verdict agrees less: the person and the
+    judge agree less than the two judges did with each other (kappa 0.51 against 0.64).
+  - **They differ mostly on weak against wrong reasons, and the fault type decides it.**
+    - 33 answers have the right root cause; 11 of them name the wrong fault type.
+    - On those 11, the person called 9 right for the wrong reasons: a wrong type is a
+      mechanism that misses. The judge called only 6 so, and 5 merely weakly argued.
+    - When the fault type was right, the person was the more generous: 17 of 22 sound,
+      against the judge's 14.
+  - **The judge misses most contradictions.**
+    - The person found a claim the data contradicts in 23 of the 39 answers, the judge in 9.
+    - The judge caught 7 of the person's 23 (30%), and 7 of its own 9 were confirmed (78%).
+    - Of the person's notes on these answers, 11 point to an onset order the data
+      contradicts: the answer calls its service the first to change when another changed
+      before it. The judge reads these as overstatements.
+    - So the judge's hallucination shares above are conservative: it flags a contradiction
+      when it is plain, and a stricter reader finds about 2.5 times as many.
+  - **The models' order is not confirmed.**
+    - The person called 7 of the 13 Haiku answers sound, 5 of the Opus ones and 7 of the
+      Sonnet ones. The judge called 5, 5 and 4.
+    - The sample is small, and it was picked to spread the judge's verdicts, so it can't
+      rank the models.
+    - But nothing in it shows Sonnet's answers to be the most weakly argued.
+  - **Limits of this check.**
+    - It rests on one person.
+    - 39 answers, chosen by the judge's verdicts, so the shares here are not the runs'
+      shares.
+    - The person saw the ground truth, as the judge does.
+    - Two answers with a wrong fault type were graded right for the right reasons. The
+      grades are kept as given.
 - **Caveats.**
   - Each answer was judged once.
   - The judge sees the ground truth. That lets it check the mechanism, but may tilt it
     towards right answers.
-  - Sound against weak is the least reliable call.
+  - The least reliable calls are sound against weak, between the two judges, and weak
+    against wrong reasons, between the judge and the person.
   - Sonnet also judged Sonnet's own answers. A preference for its own would have favoured
     Sonnet, which came out lowest, so it can't explain the result.
 - **Cost.** 673 judgments, $36 at API prices: $0.05 per Sonnet judgment and $0.12 per Opus

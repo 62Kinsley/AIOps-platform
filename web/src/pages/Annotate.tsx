@@ -44,12 +44,14 @@ function useAnnotator(): [string, (name: string) => void] {
 }
 
 export function Annotate() {
-  const { run, caseId } = useParams();
+  // answers are addressed by their place in the sample, so the run (and its model) stays hidden
+  const { n } = useParams();
   const [annotator, setAnnotator] = useAnnotator();
   const valid = /^[A-Za-z0-9_-]{1,40}$/.test(annotator);
   const [version, setVersion] = useState(0); // reload the list after a save
   const list = useApi(() => api.annotations(valid ? annotator : ""), `notes-${annotator}-${version}`);
   const cases = list.data?.cases ?? [];
+  const current = n ? cases[Number(n) - 1] : undefined;
 
   return (
     <>
@@ -79,17 +81,18 @@ export function Annotate() {
       </div>
       {list.error && <div className="card error-box">{list.error}</div>}
       {!valid && <div className="card empty">Enter your name to start.</div>}
-      {valid && run && caseId ? (
+      {valid && n && list.data && !current && <div className="card error-box">No answer {n} in the sample.</div>}
+      {valid && current ? (
         <AnnotateOne
-          key={`${run}/${caseId}`}
-          run={run}
-          caseId={caseId}
+          key={`${current.run}/${current.case_id}`}
+          run={current.run}
+          caseId={current.case_id}
           annotator={annotator}
           cases={cases}
           onSaved={() => setVersion((v) => v + 1)}
         />
       ) : (
-        valid && <SampleList cases={cases} />
+        valid && !n && <SampleList cases={cases} />
       )}
     </>
   );
@@ -102,7 +105,7 @@ function SampleList({ cases }: { cases: AnnotationItem[] }) {
         {cases.map((c, i) => (
           <li key={`${c.run}/${c.case_id}`} className="step">
             <span className="step-num">{i + 1}</span>{" "}
-            <Link to={`/annotate/${encodeURIComponent(c.run)}/${encodeURIComponent(c.case_id)}`}>
+            <Link to={`/annotate/${i + 1}`}>
               {c.case_id}
             </Link>{" "}
             {c.done ? <span className="ok">✓ annotated</span> : <span className="note">to do</span>}
@@ -140,7 +143,8 @@ function AnnotateOne(props: {
   }, [props.run, props.caseId, props.annotator]);
 
   const index = props.cases.findIndex((c) => c.run === props.run && c.case_id === props.caseId);
-  const next = props.cases.find((c, i) => i > index && !c.done) ?? props.cases.find((c) => !c.done && c !== props.cases[index]);
+  const after = (i: number) => props.cases.findIndex((c, j) => j > i && !c.done);
+  const nextIndex = after(index) >= 0 ? after(index) : after(-1) === index ? -1 : after(-1);
 
   async function save() {
     setSaving(true);
@@ -150,8 +154,7 @@ function AnnotateOne(props: {
     try {
       await api.annotate(note);
       props.onSaved();
-      navigate(next ? `/annotate/${encodeURIComponent(next.run)}/${encodeURIComponent(next.case_id)}`
-                    : "/annotate");
+      navigate(nextIndex >= 0 ? `/annotate/${nextIndex + 1}` : "/annotate");
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -219,7 +222,7 @@ function AnnotateOne(props: {
         {error && <p className="bad">{error}</p>}
         <div className="replay-controls" style={{ marginTop: 12 }}>
           <button className="button primary" disabled={!verdict || !evidence || saving} onClick={save}>
-            {saving ? "Saving…" : next ? "Save and next" : "Save"}
+            {saving ? "Saving…" : nextIndex >= 0 ? "Save and next" : "Save"}
           </button>
         </div>
       </section>
