@@ -53,6 +53,15 @@ uv run aiops-eval run anomaly             # score the no-LLM baseline on every c
 uv run pytest
 ```
 
+**Continuous integration.** GitHub Actions (`.github/workflows/ci.yml`) runs on every pull
+request and on main, with two jobs:
+- **Python tests:** the tests, with a PostgreSQL service for the dashboard's.
+- **Dashboard build:** the front end, from a clean `npm ci`, type-checked and built.
+
+The tests run on synthetic data. RCAEval's data is not in the repository, so the tests that
+need it skip themselves (4 entries). The agent runs on a Claude Code login, so CI checks
+the code, not the benchmark's numbers.
+
 Data goes to `./data` (or `$AIOPS_DATA_DIR`). Downloads come from the Parquet copy on
 [Hugging Face](https://huggingface.co/datasets/phamquiluan/RCAEval), pinned to one
 dataset commit. They resume where they stopped and skip files already on disk. `build`
