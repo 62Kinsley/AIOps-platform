@@ -865,8 +865,10 @@ The evidence, by class:
     verdict, and an evidence class.
   - Grades go to `runs/annotations/<name>.jsonl`.
   - `aiops-eval judge RUN ... --human <name>` then gives the judge's agreement with that
-    person: verdict, sound or not, evidence class (with Cohen's kappa), and how many of the
-    hallucinations the person found the judge caught.
+    person: verdict, sound or not, evidence class (with Cohen's kappa and 95% intervals), and
+    how many of the hallucinations the person found the judge caught. It also gives each
+    run's share right for the right reasons, by the judge and by the person, and lists the
+    answers where their verdicts differ.
   - **Pending: the sample has not been graded yet.**
 - **Caveats.**
   - Each answer was judged once.
