@@ -50,6 +50,7 @@ uv run aiops-data distractors --to ~/aiops-data/distractors --split test --per-g
 uv run aiops-monitoring-server            # MCP servers (stdio); see Phase 2 below
 uv run aiops-knowledge-server
 uv run aiops-eval run anomaly             # score the no-LLM baseline on every case
+uv run aiops-eval mlflow                  # sync the runs into MLflow (--extra mlops)
 uv run pytest
 ```
 
@@ -1370,6 +1371,51 @@ tool.
     found.
   - Plain contradictions are caught. Finer ones, such as a number read off the wrong
     series, slip past one checker or the other.
+
+## Experiment tracking
+
+Every run is already recorded in its directory: `run.json` holds the method and its
+parameters, and `predictions.jsonl` holds the answers. `aiops-eval mlflow` copies them into
+[MLflow](https://mlflow.org), one MLflow run per run, for browsing and comparing in its UI.
+The run directories stay the record, and MLflow is a view of them.
+The code is in `src/aiops/evaluation/tracking.py`, and MLflow is an optional dependency.
+
+```bash
+uv sync --extra mlops
+uv run aiops-eval mlflow                     # every run directory
+uv run aiops-eval mlflow agent-opus-5-5-medium-v3+agent-opus-5-5-medium-v4   # a joined run
+uv run mlflow ui --backend-store-uri sqlite:///$HOME/aiops-data/mlflow/mlflow.db --port 5001
+```
+
+**What each MLflow run holds**
+- **Params:** the method and its parameters: model, effort, tool budget, and the prompt
+  and tools versions.
+- **Metrics:** the scores and costs that `aiops-eval compare` prints, over the run's
+  cases. MLflow doesn't allow `@` in names, so `AC@1` is logged as `AC_1`.
+  - Over each split too (`test/AC_1`, `test/fault_acc`, ...). Use these to compare runs
+    that cover different cases: the baselines ran on all 735 cases, most agent runs on
+    the test split.
+  - Per dataset (`RE2-OB/AC_1`, ...).
+  - Each judge's shares, when the run was judged (`judge-sonnet-5-5-medium/hallucinated`,
+    ...), and each reporter's grades (`report-sonnet-5-5-medium/actionability`, ...).
+- **Artifacts:** `run.json`, `scores.json` and `case_scores.csv`.
+- **Tags:** the run's name (`aiops.run`), and a fingerprint of the files it was made from.
+
+**How syncing works**
+- **Store.** By default it is a SQLite file in the data directory
+  (`<data>/mlflow/mlflow.db`, artifacts next to it). `--tracking-uri` or
+  `$MLFLOW_TRACKING_URI` point elsewhere.
+- **Syncing again** skips every run whose files are unchanged, and replaces a changed one
+  rather than adding a second copy.
+- **Speed.** All 48 runs take 8 seconds and 7.5 MB.
+- **Isolation.** It is evaluator-side code, since the scores read the labels.
+- **Joined runs.** `A+B` joins runs as `compare` does, B's cases replacing A's. A case's
+  judgments and grades come from the part its answer comes from.
+  - So a join only reads well when the parts cover different cases.
+  - Haiku's `v4` covers every dataset, so `agent-haiku-5-5-medium-v3+agent-haiku-5-5-medium-v4`
+    is all v4. Only v4's RE3 answers were judged, and the judge's numbers for Haiku above
+    come from v3's RE1 and RE2 answers and v4's RE3 ones.
+  - Compare those per part, not joined.
 
 ## Dashboard
 

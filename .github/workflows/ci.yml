@@ -46,7 +46,7 @@ jobs:
           python-version: "3.12"
           enable-cache: true
       - name: Install
-        run: uv sync --locked --extra dashboard --extra rag
+        run: uv sync --locked --extra dashboard --extra rag --extra mlops
       - name: Test
         run: uv run pytest -rs
 

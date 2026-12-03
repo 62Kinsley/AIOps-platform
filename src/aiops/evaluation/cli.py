@@ -7,6 +7,7 @@
     aiops-eval batch benchmarks/model-comparison.toml --dry-run   # a plan of runs
     aiops-eval judge agent-opus-5-5-medium-v3 --split test --per-group 1   # LLM-as-a-judge
     aiops-eval report agent-opus-5-5-medium-v4 --case TT-270e8011 --grade  # incident reports
+    aiops-eval mlflow                                   # sync every run into MLflow
 
 A run lives in <data dir>/runs/<name>/ (name: --name, default the method):
 run.json and predictions.jsonl, which are label-free, and after scoring
@@ -164,16 +165,46 @@ def main(argv: list[str] | None = None) -> int:
                          help="also show 95%% bootstrap intervals, and each run's difference from "
                               "the first run")
 
+    mlflow = sub.add_parser("mlflow", help="sync the recorded runs into MLflow (needs the mlops "
+                                           "extra)")
+    mlflow.add_argument("runs", nargs="*", metavar="RUN",
+                        help="default: every run directory; A+B logs a joined run")
+    mlflow.add_argument("--tracking-uri",
+                        help="default: $MLFLOW_TRACKING_URI, else sqlite:///<data>/mlflow/mlflow.db")
+    mlflow.add_argument("--experiment", default="aiops-rca",
+                        help="the MLflow experiment (default: %(default)s)")
+
     args = parser.parse_args(argv)
     layout = DataLayout(args.data_dir) if args.data_dir else DataLayout.default()
     runs_dir = args.runs_dir or layout.root / "runs"
     try:
         return {"run": _run, "score": _score, "compare": _compare, "batch": _batch,
-                "judge": _judge, "runbooks": _runbooks,
-                "report": _reports}[args.command](args, layout, runs_dir)
+                "judge": _judge, "runbooks": _runbooks, "report": _reports,
+                "mlflow": _mlflow}[args.command](args, layout, runs_dir)
     except (FileNotFoundError, KeyError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
+
+
+def _mlflow(args, layout: DataLayout, runs_dir: Path) -> int:
+    """Sync runs into MLflow: one MLflow run per run, replaced when its files change."""
+    import os
+
+    try:
+        from aiops.evaluation.tracking import default_tracking_uri, run_names, sync
+    except ImportError as error:
+        print(f"error: {error}; install MLflow with: uv sync --extra mlops", file=sys.stderr)
+        return 1
+    uri = args.tracking_uri or os.environ.get("MLFLOW_TRACKING_URI") or default_tracking_uri(layout)
+    names = args.runs or run_names(runs_dir)
+    print(f"{len(names)} runs -> experiment {args.experiment} at {uri}", flush=True)
+    results = sync(layout, runs_dir, names, tracking_uri=uri, experiment=args.experiment)
+    for name, what in results:
+        print(f"  {name}: {what}")
+    counts = pd.Series([w.split(":")[0] for _, w in results]).value_counts()
+    print(", ".join(f"{n} {what}" for what, n in counts.items()))
+    print(f"browse them: mlflow ui --backend-store-uri {uri}")
+    return 1 if any(w.startswith("failed") for _, w in results) else 0
 
 
 def _selection_args(parser: argparse.ArgumentParser) -> None:
