@@ -1510,7 +1510,8 @@ uv run mlflow ui --backend-store-uri sqlite:///$HOME/aiops-data/mlflow/mlflow.db
 ## Dashboard
 
 A web dashboard over the runs: React and TypeScript in `web/`, a FastAPI service in
-`src/aiops/dashboard/`, and PostgreSQL. It has five pages.
+`src/aiops/dashboard/`, and PostgreSQL. It has six pages, and incident tickets
+([Tickets](#tickets), below).
 
 - **Overview:** headline figures, then one comparison side by side: the models, the
   ablations, RE3 before and after the case-id fix, or the agent's versions. It shows
@@ -1535,7 +1536,8 @@ A web dashboard over the runs: React and TypeScript in `web/`, a FastAPI service
   tools, the same isolation and checks), and streams its steps as they happen. It uses the
   plan's quota, so only one session runs at a time. Haiku costs about half a cent a case.
   The session is recorded as a run, `runs/live-<model>-<effort>/`, and shows up in the
-  replay view.
+  replay view. A finished session's answer can be opened as a ticket.
+- **Tickets:** the incident tickets opened from the answers (see [Tickets](#tickets)).
 
 ```bash
 uv sync --extra dashboard                    # FastAPI, uvicorn, psycopg
@@ -1562,9 +1564,75 @@ holds the ground truth, so treat it like `runs/` and `labels/`: agent sessions n
 it. The case and replay endpoints carry no answer; `/api/cases/{id}/truth` reveals it.
 
 **API.** `/api/overview`, `/api/runs`, `/api/compare?run=...&split=test&per_group=1`,
-`/api/cases`, `/api/cases/{id}`, `/api/cases/{id}/truth`, `/api/cases/{id}/runs/{run}`, and
+`/api/cases`, `/api/cases/{id}`, `/api/cases/{id}/truth`, `/api/cases/{id}/runs/{run}`,
 `/api/live`, which starts a session (POST) and streams its events
-(`/api/live/{id}/events`, server-sent events).
+(`/api/live/{id}/events`, server-sent events), and `/api/tickets` (below).
+
+### Tickets
+
+An answer is where an incident starts, not where it ends. A ticket turns one run's answer
+to one case into work an on-call engineer follows to the end. The code is in
+`src/aiops/dashboard/tickets.py`, and the pages are *Tickets* and a ticket's own page.
+
+**Opening a ticket**
+- **From the dashboard:** with *Open a ticket* under an answer in the case replay, or under
+  a live session's answer.
+- **From the command line**, on every answer of a run that has no ticket yet:
+  `aiops-dashboard tickets RUN [--case ID ...] [--assignee NAME]`.
+- **One ticket per answer.**
+
+**What a ticket holds**
+- **The diagnosis, copied when the ticket was opened:** the ranked root causes, the fault
+  type, the evidence, and the incident report when the answer has one.
+  - Loading a run again replaces the run's rows, and never touches its tickets: the
+    tickets have no foreign key to the run.
+  - Like the case pages, a ticket shows what the investigation found, never the ground
+    truth. To compare, its case link opens the replay on its run, where the answer stays
+    hidden until revealed.
+- **A checklist:** the report's remediation steps (with their risk) and verification
+  steps. People check them off and add their own.
+- **A timeline:** every change, comment and step checked, with who made it and when.
+- **Severity,** proposed from the report's impact and changeable by people:
+  - `sev2` when a user-facing entry point (`frontend`, `front-end`, `ts-ui-dashboard`)
+    or three or more services show symptoms;
+  - `sev3` otherwise, and when there is no report;
+  - `sev4` when the report lists no impact;
+  - `sev1` is left to people.
+
+**Statuses.** A ticket goes `open` → `investigating` → `mitigated` → `resolved` → `closed`:
+
+| From | It can become |
+|---|---|
+| open | investigating, mitigated, resolved, closed |
+| investigating | mitigated, resolved, open |
+| mitigated | resolved, investigating |
+| resolved | closed, open (reopened) |
+| closed | open (reopened) |
+
+The service refuses any other move.
+- **Closing a ticket that wasn't resolved** needs a reason, such as a duplicate or a false
+  alarm.
+- **A refused change leaves the ticket as it was,** even when other fields came with it.
+- **Resolving** stamps the time, and reopening clears it.
+
+**People.** There are no accounts: it is a local tool. Every change carries the name of
+whoever made it, which the browser remembers. Assignees are names too.
+
+**API.**
+- `GET /api/tickets`, filtered by `status`, `severity`, `assignee` (empty for unassigned),
+  `service`, `case_id`, `run`, and `q`, which searches titles, summaries, services, cases
+  and `#id`. It returns the counts per status too.
+- `POST /api/tickets` opens one.
+- `GET /api/tickets/{id}` returns it with its checklist, its timeline and the statuses it
+  can move to.
+- `PATCH /api/tickets/{id}` changes the status, assignee, severity or title, with a note.
+- `POST /api/tickets/{id}/comments` adds a comment.
+- `PATCH /api/tickets/{id}/steps/{seq}` checks or unchecks a step, and
+  `POST /api/tickets/{id}/steps` adds one.
+- Refused moves answer 409, unknown tickets 404, and bad names or fields 422.
+
+`aiops-dashboard serve` creates the tickets' tables on a database ingested before they
+existed.
 
 **Charts** follow one set of rules:
 - bars at most 24 px thick, with a rounded end at the value and a square one at the
@@ -1582,6 +1650,17 @@ it. The case and replay endpoints carry no answer; `/api/cases/{id}/truth` revea
 - judgments, shown only with the truth;
 - annotations: listing the sample, saving and replacing a grade, and refusing bad ones;
 - serving the built front end.
+
+`tests/test_tickets.py` covers:
+- opening a ticket from an answer with a report, and from one without;
+- one ticket per answer;
+- no ground truth in a ticket;
+- every status move, the refused ones, and a refused change rolled back whole;
+- the timeline;
+- checklists and comments;
+- filters and search;
+- tickets surviving a new ingest;
+- the command line.
 
 It needs a PostgreSQL server where it can create a throwaway database
 (`$AIOPS_TEST_DATABASE_URL`, default `postgresql://localhost/postgres`), and skips

@@ -2,6 +2,7 @@
 
     aiops-dashboard ingest                    # every case, every run under <data dir>/runs
     aiops-dashboard ingest agent-opus-5-5-medium-v3
+    aiops-dashboard tickets agent-opus-5-5-medium-v4 --case RE2-OB-0078b4ee   # open tickets
     aiops-dashboard serve                     # http://127.0.0.1:8000 (API under /api)
 
 The database is $AIOPS_DATABASE_URL (default postgresql://localhost/aiops). It
@@ -33,6 +34,13 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     ingest = sub.add_parser("ingest", help="load cases and runs into the database")
     ingest.add_argument("runs", nargs="*", metavar="RUN", help="default: every run")
+    tickets = sub.add_parser("tickets", help="open a ticket on each answer of a run that has "
+                                             "none yet (the run must be ingested)")
+    tickets.add_argument("run", help="an ingested run")
+    tickets.add_argument("--case", nargs="+", metavar="ID", help="just these cases")
+    tickets.add_argument("--assignee", help="assign the new tickets to this person")
+    tickets.add_argument("--actor", default="aiops-dashboard",
+                         help="who opens them, in their timelines (default: %(default)s)")
     serve = sub.add_parser("serve", help="serve the API and the built front end")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
@@ -43,8 +51,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "ingest":
             return _ingest(args, layout)
+        if args.command == "tickets":
+            return _tickets(args)
         return _serve(args, layout)
-    except (FileNotFoundError, psycopg.OperationalError) as error:
+    except (FileNotFoundError, KeyError, psycopg.OperationalError) as error:
+        if isinstance(error, KeyError):
+            error = error.args[0]
         print(f"error: {error}".rstrip(), file=sys.stderr)
         return 1
 
@@ -64,13 +76,28 @@ def _ingest(args, layout: DataLayout) -> int:
     return 0
 
 
+def _tickets(args) -> int:
+    from aiops.dashboard.db import create_schema
+    from aiops.dashboard.tickets import open_tickets
+
+    with connect(args.database_url) as conn:
+        create_schema(conn)
+        opened = open_tickets(conn, args.run, args.case, actor=args.actor, assignee=args.assignee)
+    ids = opened["ids"]
+    n = opened["opened"]
+    print(f"{n} ticket{'' if n == 1 else 's'} opened on {args.run}'s answers"
+          + (f": #{ids[0]}" + (f" to #{ids[-1]}" if len(ids) > 1 else "") if ids else ""))
+    return 0
+
+
 def _serve(args, layout: DataLayout) -> int:
     import uvicorn
 
     from aiops.dashboard.api import create_app
+    from aiops.dashboard.db import create_schema
 
-    with connect(args.database_url):  # fail early when the database is down
-        pass
+    with connect(args.database_url) as conn:  # fail early when the database is down
+        create_schema(conn)  # the tickets' tables, on a database ingested before they existed
     if not (args.static / "index.html").is_file():
         print(f"no built front end in {args.static}: serving the API only "
               "(build it with `npm run build` in web/)", file=sys.stderr)

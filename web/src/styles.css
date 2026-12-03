@@ -123,6 +123,7 @@ input {
   display: flex;
   gap: 4px;
   flex: 1;
+  min-width: 0; /* scroll inside the bar instead of widening the page */
   overflow-x: auto;
 }
 
@@ -238,6 +239,7 @@ h2 {
 
 .field {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   color: var(--text-secondary);
@@ -654,6 +656,109 @@ pre {
   }
 }
 
+/* ------------------------------------------------------------------ tickets */
+
+.input,
+textarea.input {
+  font: inherit;
+  color: inherit;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 10px;
+  min-width: 0;
+}
+
+textarea.input {
+  width: 100%;
+  resize: vertical;
+}
+
+.input[aria-invalid="true"] {
+  border-color: var(--critical);
+}
+
+.sev {
+  font-weight: 600;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.badge.status-resolved,
+.badge.status-closed {
+  color: var(--good-text);
+}
+
+.badge.status-open {
+  color: var(--text-primary);
+}
+
+.ticket-link {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.timeline {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 0 14px;
+  border-left: 2px solid var(--grid);
+  display: grid;
+  gap: 12px;
+  font-size: 14px;
+}
+
+.timeline li {
+  position: relative;
+}
+
+.timeline li::before {
+  content: "";
+  position: absolute;
+  left: -20px;
+  top: 6px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--surface);
+  border: 2px solid var(--baseline);
+}
+
+.timeline blockquote {
+  margin: 4px 0 0;
+  padding: 6px 10px;
+  background: var(--surface-2);
+  border-radius: 6px;
+  white-space: pre-wrap;
+}
+
+.checklist {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+  font-size: 14px;
+}
+
+.checklist label {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  cursor: pointer;
+}
+
+.checklist input {
+  margin-top: 3px;
+}
+
+.checklist li.done strong {
+  text-decoration: line-through;
+  color: var(--text-secondary);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .step,
   .answer {
@@ -668,5 +773,11 @@ pre {
   .topbar {
     padding: 0 16px;
     gap: 12px;
+  }
+  .topbar .field .note {
+    display: none; /* the theme picker without its label */
+  }
+  .grid-2 {
+    grid-template-columns: minmax(0, 1fr);
   }
 }

@@ -4,7 +4,8 @@ Scores are computed by the evaluator's own functions, so they match
 ``aiops-eval compare``. A case's page shows no answer until asked:
 ``/api/cases/{id}`` and a run's steps carry no ground truth, and
 ``/api/cases/{id}/truth`` reveals it. ``/api/live`` runs the agent on one case
-and streams its steps (see :mod:`aiops.dashboard.live`).
+and streams its steps (see :mod:`aiops.dashboard.live`). ``/api/tickets`` holds the
+incident tickets opened from the answers (see :mod:`aiops.dashboard.tickets`).
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from pydantic import BaseModel, Field
 from aiops.data.catalog import DataLayout
 from aiops.dashboard.db import connect
 from aiops.dashboard.live import EFFORTS, MODELS, Busy, LiveRunner
+from aiops.dashboard.tickets import router as tickets_router
 from aiops.evaluation.compare import COST_COLUMNS, compare
 from aiops.evaluation.judge import (ANNOTATION_FIELDS, ANNOTATIONS_DIR, SAMPLE_FILE,
                                     load_annotations)
@@ -304,6 +306,9 @@ def create_app(database_url: str | None = None, static_dir: Path | None = None,
             SELECT reporter, report FROM reports WHERE case_id = %s AND run = %s
             ORDER BY reporter""", (case_id, run_name)).fetchall()
         return _clean(row)
+
+    # incident tickets opened from the answers (aiops.dashboard.tickets)
+    app.include_router(tickets_router(_clean))
 
     if static_dir is not None and (static_dir / "index.html").is_file():
         root = static_dir.resolve()

@@ -14,6 +14,7 @@ import { dollars, seconds } from "../format";
 import { paramsOf, runLabel } from "../runs";
 import { useApi } from "../useApi";
 import { Answer, StepCard, TruthPanel } from "./CaseReplay";
+import { TicketButton } from "../components/tickets";
 
 const MODEL_NAMES: Record<string, string> = {
   "claude-haiku-5-5": "Haiku 5.5",
@@ -238,6 +239,11 @@ export function Live() {
               ),
             )}
           </ol>
+          {answer?.services && done && !done.error && (
+            <div style={{ marginTop: 8 }}>
+              <TicketButton run={session.run} caseId={session.case_id} />
+            </div>
+          )}
           {answer?.services && (
             <div style={{ marginTop: 8 }}>
               <Answer
