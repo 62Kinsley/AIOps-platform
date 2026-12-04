@@ -313,7 +313,7 @@ class NewStep(BaseModel):
 
 
 def _conn(request: Request):
-    with connect(request.app.state.database_url) as conn:
+    with connect(request.app.state.database_url, request.app.state.demo) as conn:
         yield conn
 
 

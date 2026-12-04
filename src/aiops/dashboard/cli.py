@@ -4,6 +4,7 @@
     aiops-dashboard ingest agent-opus-5-5-medium-v3
     aiops-dashboard tickets agent-opus-5-5-medium-v4 --case RE2-OB-0078b4ee   # open tickets
     aiops-dashboard serve                     # http://127.0.0.1:8000 (API under /api)
+    aiops-dashboard serve --demo              # read-only, for a public deployment
 
 The database is $AIOPS_DATABASE_URL (default postgresql://localhost/aiops). It
 holds the ground truth, like runs/ and labels/.
@@ -12,6 +13,7 @@ holds the ground truth, like runs/ and labels/.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -46,6 +48,10 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument("--port", type=int, default=8000)
     serve.add_argument("--static", type=Path, default=STATIC_DIR,
                        help="built front end to serve (default: web/dist)")
+    serve.add_argument("--demo", action="store_true",
+                       default=os.environ.get("AIOPS_DEMO", "").lower() in ("1", "true", "yes"),
+                       help="a read-only demo: GET requests only, no live runs, no annotations "
+                            "(default: $AIOPS_DEMO)")
     args = parser.parse_args(argv)
     layout = DataLayout(args.data_dir) if args.data_dir else DataLayout.default()
     try:
@@ -96,13 +102,18 @@ def _serve(args, layout: DataLayout) -> int:
     from aiops.dashboard.api import create_app
     from aiops.dashboard.db import create_schema
 
-    with connect(args.database_url) as conn:  # fail early when the database is down
-        create_schema(conn)  # the tickets' tables, on a database ingested before they existed
+    with connect(args.database_url, read_only=args.demo) as conn:  # fail early if it's down
+        if args.demo:
+            conn.execute("SELECT 1")
+        else:  # the tickets' tables, on a database ingested before they existed
+            create_schema(conn)
     if not (args.static / "index.html").is_file():
         print(f"no built front end in {args.static}: serving the API only "
               "(build it with `npm run build` in web/)", file=sys.stderr)
+    if args.demo:
+        print("a read-only demo: live runs, annotations and changes are off", file=sys.stderr)
     app = create_app(args.database_url, args.static, layout,
-                     args.runs_dir or layout.root / "runs")
+                     args.runs_dir or layout.root / "runs", demo=args.demo)
     uvicorn.run(app, host=args.host, port=args.port)
     return 0
 

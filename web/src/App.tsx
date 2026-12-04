@@ -1,6 +1,9 @@
 import { useEffect, useState } from "react";
 import { NavLink, Route, Routes } from "react-router-dom";
 
+import { api } from "./api";
+import { ConfigContext } from "./config";
+
 import { CaseReplay } from "./pages/CaseReplay";
 import { Cases } from "./pages/Cases";
 import { Live } from "./pages/Live";
@@ -8,6 +11,7 @@ import { Annotate } from "./pages/Annotate";
 import { Overview } from "./pages/Overview";
 import { TicketDetail } from "./pages/TicketDetail";
 import { Tickets } from "./pages/Tickets";
+import { useApi } from "./useApi";
 
 type Theme = "system" | "light" | "dark";
 
@@ -32,10 +36,16 @@ function useTheme(): [Theme, (theme: Theme) => void] {
   return [theme, setTheme];
 }
 
+function OffInDemo({ what }: { what: string }) {
+  return <div className="card empty">{what} is off in this read-only demo.</div>;
+}
+
 export function App() {
   const [theme, setTheme] = useTheme();
+  const config = useApi(() => api.config(), "config");
+  const demo = config.data?.demo ?? false;
   return (
-    <>
+    <ConfigContext.Provider value={{ demo }}>
       <header className="topbar">
         <span className="brand">AIOps RCA</span>
         <nav className="nav">
@@ -43,9 +53,9 @@ export function App() {
             Overview
           </NavLink>
           <NavLink to="/cases">Cases</NavLink>
-          <NavLink to="/live">Live run</NavLink>
+          {!demo && <NavLink to="/live">Live run</NavLink>}
           <NavLink to="/tickets">Tickets</NavLink>
-          <NavLink to="/annotate">Annotate</NavLink>
+          {!demo && <NavLink to="/annotate">Annotate</NavLink>}
         </nav>
         <label className="field">
           <span className="note">Theme</span>
@@ -56,19 +66,26 @@ export function App() {
           </select>
         </label>
       </header>
+      {demo && (
+        <div className="demo-banner" role="note">
+          <strong>Read-only demo.</strong> Compare the runs, replay how the agent investigated
+          each case, and read the tickets. Running the agent live, annotating, and changing
+          tickets are off here.
+        </div>
+      )}
       <main>
         <Routes>
           <Route path="/" element={<Overview />} />
           <Route path="/cases" element={<Cases />} />
           <Route path="/cases/:caseId" element={<CaseReplay />} />
-          <Route path="/live" element={<Live />} />
+          <Route path="/live" element={demo ? <OffInDemo what="Running the agent live" /> : <Live />} />
           <Route path="/tickets" element={<Tickets />} />
           <Route path="/tickets/:id" element={<TicketDetail />} />
-          <Route path="/annotate" element={<Annotate />} />
-          <Route path="/annotate/:n" element={<Annotate />} />
+          <Route path="/annotate" element={demo ? <OffInDemo what="Annotating" /> : <Annotate />} />
+          <Route path="/annotate/:n" element={demo ? <OffInDemo what="Annotating" /> : <Annotate />} />
           <Route path="*" element={<div className="card empty">No such page.</div>} />
         </Routes>
       </main>
-    </>
+    </ConfigContext.Provider>
   );
 }

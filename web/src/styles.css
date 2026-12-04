@@ -145,6 +145,19 @@ input {
   font-weight: 600;
 }
 
+.demo-banner {
+  padding: 8px 24px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.demo-banner strong {
+  color: var(--text-primary);
+}
+
 main {
   max-width: 1240px;
   margin: 0 auto;
@@ -773,6 +786,9 @@ textarea.input {
   .topbar {
     padding: 0 16px;
     gap: 12px;
+  }
+  .demo-banner {
+    padding: 8px 16px;
   }
   .topbar .field .note {
     display: none; /* the theme picker without its label */
