@@ -1513,8 +1513,9 @@ A web dashboard over the runs: React and TypeScript in `web/`, a FastAPI service
 `src/aiops/dashboard/`, and PostgreSQL. It has six pages, and incident tickets
 ([Tickets](#tickets), below).
 
-- **Overview:** headline figures, then one comparison side by side: the models, the
-  ablations, RE3 before and after the case-id fix, or the agent's versions. It shows
+- **Overview:** headline figures for the current version (Opus 5.5, RE3 from the rerun
+  with public ids, as in the tables above), then one comparison side by side: the models,
+  the ablations, RE3 before and after the case-id fix, or the agent's versions. It shows
   scores, cost per case, the scores per fault type and per dataset, the LLM judge's
   verdicts, and the runs in the database. Every chart switches to its table. `?compare=case-ids` opens a comparison
   directly.
@@ -1559,12 +1560,14 @@ and passes `/api` on to the service.
 the blind view and the labels) and every run, and loading a run again replaces it. Each
 prediction is scored by the evaluator's own `score_cases`, and the comparisons use the
 same code as `aiops-eval compare` (`aiops.evaluation.compare`), so the numbers match the
-command line. The steps of each agent session are read from its transcript. The database
+command line. Runs join as `A+B` there too, B's cases replacing A's, and a joined run's
+judgments come from the part each answer comes from. The steps of each agent session are
+read from its transcript. The database
 holds the ground truth, so treat it like `runs/` and `labels/`: agent sessions never see
 it. The case and replay endpoints carry no answer; `/api/cases/{id}/truth` reveals it.
 
 **API.** `/api/overview`, `/api/runs`, `/api/compare?run=...&split=test&per_group=1`,
-`/api/cases`, `/api/cases/{id}`, `/api/cases/{id}/truth`, `/api/cases/{id}/runs/{run}`,
+`/api/judgments?run=...`, `/api/cases`, `/api/cases/{id}`, `/api/cases/{id}/truth`, `/api/cases/{id}/runs/{run}`,
 `/api/live`, which starts a session (POST) and streams its events
 (`/api/live/{id}/events`, server-sent events), `/api/tickets` (below), and `/api/config`,
 which says whether the server is a read-only demo ([Deploying](#deploying-a-read-only-demo)).

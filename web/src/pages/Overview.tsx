@@ -18,16 +18,14 @@ import {
   type Column,
 } from "../components/charts";
 import { count, dollars, percent, score, seconds } from "../format";
-import { PRESETS, available, paramsOf, runLabel } from "../runs";
+import { CURRENT, PRESETS, available, paramsOf, runLabel } from "../runs";
 import { useApi } from "../useApi";
-
-const OPUS = "agent-opus-5-5-medium-v3";
 
 export function Overview() {
   const overview = useApi(api.overview, "overview");
   const runs = useApi(api.runs, "runs");
   const headline = useApi(
-    () => api.compare([OPUS, "anomaly"], { split: "test", perGroup: null }),
+    () => api.compare([CURRENT, "anomaly"], { split: "test", perGroup: null }),
     "headline",
   );
   // ?compare=<preset id> opens that comparison
@@ -71,12 +69,12 @@ export function Overview() {
             <StatTile
               label="Root cause ranked first"
               value={percent(opus["AC@1"])}
-              sub={`Opus 5.5 (v3), ${headline.data!.cases} test cases`}
+              sub={`Opus 5.5, ${headline.data!.cases} test cases`}
             />
             <StatTile
               label="Fault type named right"
               value={percent(opus["fault acc"])}
-              sub="Opus 5.5 (v3); see Case ids for RE3"
+              sub="Opus 5.5; RE3 rerun with public ids (see Case ids)"
             />
           </>
         )}

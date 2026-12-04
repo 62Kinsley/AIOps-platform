@@ -142,6 +142,29 @@ def test_the_api_scores_runs_as_the_evaluator_does(incident_layout, database, lo
     assert client.get("/api/compare").status_code == 422
 
 
+def test_joined_runs_score_as_the_command_line_joins_them(incident_layout, database, loaded):
+    _, runs = loaded
+    client = TestClient(create_app(database))
+    joined = "anomaly+agent-opus-5-5-medium"  # the agent's RE2-OB answers over the baseline's
+    result = client.get("/api/compare", params={"run": [joined, "anomaly"]}).json()
+    assert result["cases"] == 6
+    p = eval_cli.load_run(runs, joined)
+    expected = compare({joined: score_cases(p, incident_layout).merge(case_costs(p), on="case_id")})
+    for key, value in expected["summary"][0].items():
+        assert result["summary"][0][key] == pytest.approx(None if value != value else value), key
+    for metric, rows in expected["per_dataset"].items():
+        for key, value in rows[0].items():
+            if key != "run":
+                want = None if value is None or value != value else value
+                assert result["per_dataset"][metric][0][key] == pytest.approx(want), (metric, key)
+    alone = client.get("/api/compare", params={"run": ["agent-opus-5-5-medium", "anomaly"],
+                                                "dataset": "RE2-OB"}).json()
+    ac1 = result["per_dataset"]["AC@1"]
+    assert ac1[0]["RE2-OB"] == pytest.approx(alone["per_dataset"]["AC@1"][0]["RE2-OB"])
+    assert ac1[0]["RE3-SS"] == pytest.approx(ac1[1]["RE3-SS"])  # the baseline's answers
+    assert client.get("/api/compare", params={"run": "anomaly+missing"}).status_code == 404
+
+
 def test_a_case_shows_no_answer_until_asked(incident_layout, database, loaded, planted_case_id):
     client = TestClient(create_app(database))
     listed = client.get("/api/cases", params={"run": "agent-opus-5-5-medium",
@@ -273,6 +296,11 @@ def test_judgments_are_loaded_and_shown_with_the_truth(incident_layout, database
     assert summary == [{"run": "agent-opus-5-5-medium", "judged": 1, "right_sound": 1.0,
                         "right_weak": 0.0, "right_wrong": 0.0, "wrong": 0.0, "prior": 0.0,
                         "claims_supported": 0.5}]
+    # a joined run's case is judged as the part that answers it was: the agent's in the
+    # first join; in the second the baseline answers every case, and it has no judgments
+    joined = client.get("/api/judgments", params={"run": ["anomaly+agent-opus-5-5-medium",
+                                                          "agent-opus-5-5-medium+anomaly"]}).json()
+    assert joined == [{**summary[0], "run": "anomaly+agent-opus-5-5-medium"}]
 
 
 def test_people_annotate_a_sample_of_answers(incident_layout, database, loaded, planted_case_id,
