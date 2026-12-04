@@ -102,6 +102,56 @@ CREATE TABLE IF NOT EXISTS reports (
     PRIMARY KEY (run, case_id, reporter),
     FOREIGN KEY (run, case_id) REFERENCES predictions (run, case_id) ON DELETE CASCADE
 );
+
+-- Incident tickets (aiops.dashboard.tickets).
+-- Tickets are people's records: no foreign key to a run, whose rows a new ingest replaces
+CREATE TABLE IF NOT EXISTS tickets (
+    id         bigserial PRIMARY KEY,
+    title      text NOT NULL,
+    case_id    text NOT NULL REFERENCES cases (case_id),
+    run        text,          -- the run whose answer opened it, if any
+    system     text NOT NULL,
+    service    text NOT NULL, -- the suspected root cause
+    fault_type text,
+    confidence text CHECK (confidence IN ('high', 'medium', 'low')),
+    severity   text NOT NULL CHECK (severity IN ('sev1', 'sev2', 'sev3', 'sev4')),
+    status     text NOT NULL DEFAULT 'open'
+               CHECK (status IN ('open', 'investigating', 'mitigated', 'resolved', 'closed')),
+    assignee   text,
+    summary    text NOT NULL,
+    diagnosis  jsonb NOT NULL, -- the answer and its report, as they were when it was opened
+    created    timestamptz NOT NULL DEFAULT now(),
+    updated    timestamptz NOT NULL DEFAULT now(),
+    resolved   timestamptz
+);
+CREATE UNIQUE INDEX IF NOT EXISTS tickets_answer ON tickets (run, case_id) WHERE run IS NOT NULL;
+CREATE INDEX IF NOT EXISTS tickets_status ON tickets (status);
+
+CREATE TABLE IF NOT EXISTS ticket_steps (
+    ticket_id bigint NOT NULL REFERENCES tickets (id) ON DELETE CASCADE,
+    seq       integer NOT NULL,
+    kind      text NOT NULL CHECK (kind IN ('remediation', 'verification')),
+    text      text NOT NULL,
+    why       text,
+    risk      text CHECK (risk IN ('low', 'medium', 'high')),
+    done      boolean NOT NULL DEFAULT false,
+    done_by   text,
+    done_at   timestamptz,
+    PRIMARY KEY (ticket_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS ticket_events (
+    id        bigserial PRIMARY KEY,
+    ticket_id bigint NOT NULL REFERENCES tickets (id) ON DELETE CASCADE,
+    at        timestamptz NOT NULL DEFAULT now(),
+    actor     text NOT NULL,
+    kind      text NOT NULL
+              CHECK (kind IN ('created', 'status', 'assigned', 'severity', 'title', 'comment',
+                              'step', 'step added')),
+    body      text,
+    data      jsonb NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS ticket_events_ticket ON ticket_events (ticket_id, id);
 """
 
 

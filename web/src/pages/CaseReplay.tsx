@@ -3,6 +3,7 @@ import { Link, useParams, useSearchParams } from "react-router-dom";
 
 import { api, type Judgment, type Report, type RunResult, type Session, type Step, type Truth } from "../api";
 import { Outcome } from "../components/charts";
+import { TicketButton } from "../components/tickets";
 import { count, dollars, duration, seconds } from "../format";
 import { isAgent, paramsOf, runLabel, toolName, toolServer } from "../runs";
 import { useApi } from "../useApi";
@@ -36,7 +37,9 @@ export function CaseReplay() {
   }, [caseId]);
 
   const agentRuns = (info.data?.runs ?? []).filter(isAgent);
-  const defaults = PREFERRED.filter((r) => agentRuns.includes(r));
+  // ?run=NAME opens the case on that run (a ticket links here so)
+  const asked = search.getAll("run").filter((r) => agentRuns.includes(r));
+  const defaults = asked.length ? asked : PREFERRED.filter((r) => agentRuns.includes(r));
   const chosen = picked ?? (defaults.length ? defaults : agentRuns.slice(0, 1));
   const sessions = useApi(
     () => Promise.all(chosen.map((r) => api.session(caseId, r))),
@@ -167,6 +170,7 @@ export function CaseReplay() {
           <SessionColumn
             key={s.run}
             session={s}
+            caseId={caseId}
             label={label(s.run)}
             shown={shown}
             result={truth?.results[s.run]}
@@ -198,6 +202,7 @@ export function TruthPanel({ truth, label }: { truth: Truth; label: (name: strin
 
 function SessionColumn(props: {
   session: Session;
+  caseId: string;
   label: string;
   shown: number;
   result: RunResult | undefined;
@@ -226,6 +231,11 @@ function SessionColumn(props: {
         )}
       </div>
       {session.error && <div className="error-box">{session.error}</div>}
+      {!session.error && session.services.length > 0 && (
+        <div style={{ margin: "4px 0 8px" }}>
+          <TicketButton run={session.run} caseId={props.caseId} />
+        </div>
+      )}
       <ol className="steps">
         {steps.map((step, i) =>
           step.kind === "answer" ? (

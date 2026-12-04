@@ -251,8 +251,12 @@ export type LiveEvent =
   | { type: "done"; error: string | null; run: string; answer: LiveAnswer };
 
 async function post<T>(path: string, body: unknown): Promise<T> {
+  return send<T>("POST", path, body);
+}
+
+async function send<T>(method: "POST" | "PATCH", path: string, body: unknown): Promise<T> {
   const response = await fetch(`/api${path}`, {
-    method: "POST",
+    method,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
@@ -284,6 +288,86 @@ export interface Annotation {
   notes: string;
 }
 
+export const STATUSES = ["open", "investigating", "mitigated", "resolved", "closed"] as const;
+export type TicketStatus = (typeof STATUSES)[number];
+export const SEVERITIES = ["sev1", "sev2", "sev3", "sev4"] as const;
+export type Severity = (typeof SEVERITIES)[number];
+
+/** A ticket as the list shows it. */
+export interface TicketSummary {
+  id: number;
+  title: string;
+  case_id: string;
+  run: string | null;
+  system: string;
+  service: string;
+  fault_type: string | null;
+  confidence: "high" | "medium" | "low" | null;
+  severity: Severity;
+  status: TicketStatus;
+  assignee: string | null;
+  created: string;
+  updated: string;
+  resolved: string | null;
+  steps: number; // remediation steps, and how many are done
+  steps_done: number;
+}
+
+export interface TicketStep {
+  seq: number;
+  kind: "remediation" | "verification";
+  text: string;
+  why: string | null;
+  risk: "low" | "medium" | "high" | null;
+  done: boolean;
+  done_by: string | null;
+  done_at: string | null;
+}
+
+export interface TicketEvent {
+  id: number;
+  at: string;
+  actor: string;
+  kind: "created" | "status" | "assigned" | "severity" | "title" | "comment" | "step" | "step added";
+  body: string | null;
+  data: Record<string, unknown>;
+}
+
+/** A ticket with its diagnosis (copied when it was opened), checklist and timeline. */
+export interface TicketDetail extends Omit<TicketSummary, "steps" | "steps_done"> {
+  summary: string;
+  diagnosis: {
+    causes: { service: string; metric: string }[];
+    fault: string | null;
+    evidence: string | null;
+    reporter: string | null;
+    report: Report | null;
+  };
+  steps: TicketStep[];
+  events: TicketEvent[];
+  next_statuses: TicketStatus[];
+}
+
+export interface TicketFilters {
+  status?: string[];
+  severity?: string[];
+  assignee?: string | null; // "" = unassigned
+  service?: string | null;
+  case_id?: string | null;
+  run?: string | null;
+  q?: string | null;
+}
+
+export interface TicketChange {
+  status?: TicketStatus;
+  assignee?: string; // "" unassigns
+  severity?: Severity;
+  title?: string;
+  note?: string;
+}
+
+const ticketPath = (id: number) => `/tickets/${id}`;
+
 export const api = {
   overview: () => get<Overview>("/overview"),
   runs: () => get<RunInfo[]>("/runs"),
@@ -308,4 +392,20 @@ export const api = {
   liveStart: (caseId: string, model: string, effort: string) =>
     post<LiveInfo>("/live", { case_id: caseId, model, effort }),
   liveEvents: (id: string) => new EventSource(`/api/live/${encodeURIComponent(id)}/events`),
+  tickets: (filters: TicketFilters = {}) =>
+    get<{ tickets: TicketSummary[]; counts: Record<TicketStatus, number> }>(
+      "/tickets",
+      filters as Params,
+    ),
+  ticket: (id: number) => get<TicketDetail>(ticketPath(id)),
+  openTicket: (run: string, caseId: string, actor: string) =>
+    post<TicketDetail>("/tickets", { run, case_id: caseId, actor }),
+  changeTicket: (id: number, actor: string, change: TicketChange) =>
+    send<TicketDetail>("PATCH", ticketPath(id), { actor, ...change }),
+  comment: (id: number, actor: string, body: string) =>
+    post<TicketDetail>(`${ticketPath(id)}/comments`, { actor, body }),
+  checkStep: (id: number, seq: number, actor: string, done: boolean) =>
+    send<TicketDetail>("PATCH", `${ticketPath(id)}/steps/${seq}`, { actor, done }),
+  addStep: (id: number, actor: string, kind: TicketStep["kind"], text: string) =>
+    post<TicketDetail>(`${ticketPath(id)}/steps`, { actor, kind, text }),
 };
