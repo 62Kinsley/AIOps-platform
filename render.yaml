@@ -5,7 +5,7 @@ services:
     name: aiops-dashboard
     runtime: docker
     plan: free
-    region: ohio
+    region: oregon
     branch: main
     # /api/config reads no database, so health checks don't keep the database awake
     healthCheckPath: /api/config

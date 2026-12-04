@@ -1692,7 +1692,8 @@ docker run --rm -p 8080:8000 \
 ```
 
 **Hosting.** One free setup: a [Neon](https://neon.tech) database (Postgres 17) and a
-[Render](https://render.com) web service, both in US East (Ohio):
+[Render](https://render.com) web service, in the same region (here US West, Oregon): every
+page makes several queries, so the service should be next to its database.
 
 1. **Load the database.** Create a Neon project and copy its direct connection string
    (the host without `-pooler`). It holds a password: keep it out of the repo. Then copy
