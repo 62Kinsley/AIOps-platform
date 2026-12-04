@@ -37,7 +37,9 @@ from aiops.evaluation.judge import (ANNOTATION_FIELDS, ANNOTATIONS_DIR, SAMPLE_F
                                     load_annotations)
 from aiops.evaluation.scoring import SPLITS
 
-Runs = Annotated[list[str], Query(alias="run", description="run names; repeat for several")]
+Runs = Annotated[list[str], Query(alias="run", description="run names; repeat for several. "
+                                  "A+B joins runs as aiops-eval compare does, B's cases "
+                                  "replacing A's")]
 Split = Annotated[str, Query(pattern=f"^({'|'.join(SPLITS)})$")]
 PerGroup = Annotated[int | None, Query(ge=1, description="at most N cases per (root cause, fault)")]
 Datasets = Annotated[list[str] | None, Query(alias="dataset")]
@@ -50,6 +52,61 @@ SELECT p.case_id, c.dataset, c.split, c.root_cause_service, c.fault, c.fault_typ
 FROM predictions p JOIN cases c USING (case_id)
 WHERE p.run = %s AND p.case_id = ANY(%s)
 """
+
+# one row per judged answer, for the shares /api/judgments gives
+JUDGED = """
+SELECT run, case_id, verdict, relies_on_prior,
+       (SELECT count(*) FROM jsonb_array_elements(claims) c
+        WHERE c ->> 'support' = 'supported') AS supported,
+       jsonb_array_length(claims) AS claims
+FROM judgments WHERE run = ANY(%s) AND judge = %s AND error IS NULL
+"""
+VERDICTS = {"right_sound": "right_for_right_reasons", "right_weak": "right_for_weak_reasons",
+            "right_wrong": "right_for_wrong_reasons", "wrong": "wrong_answer"}
+
+
+def parts(name: str) -> list[str]:
+    """The runs a name joins: ``A+B`` is A with B's cases replacing A's, as in
+    ``aiops-eval compare`` (``agent-opus-5-5-medium-v3+agent-opus-5-5-medium-v4``: v4's RE3
+    rerun over v3). A plain name is one part."""
+    return name.split("+")
+
+
+def _owners(conn: psycopg.Connection, name: str,
+            cases: list[str] | None = None) -> dict[str, str]:
+    """For each case a (joined) run answers, the part whose answer it is: the last that has
+    the case."""
+    owner: dict[str, str] = {}
+    for part in parts(name):
+        rows = conn.execute("SELECT case_id FROM predictions WHERE run = %s"
+                            + ("" if cases is None else " AND case_id = ANY(%s)"),
+                            (part,) if cases is None else (part, cases))
+        owner.update((row["case_id"], part) for row in rows)
+    return owner
+
+
+def _scored(conn: psycopg.Connection, owner: dict[str, str], cases: list[str]) -> pd.DataFrame:
+    """score_cases' rows for the cases, each from the part that answers it."""
+    by_part: dict[str, list[str]] = {}
+    for case_id in cases:
+        by_part.setdefault(owner[case_id], []).append(case_id)
+    frame = pd.DataFrame([row for part, ids in by_part.items()
+                          for row in conn.execute(SCORED, (part, ids))])
+    columns = COST_COLUMNS + ["rank", "rank_fine"]
+    frame[columns] = frame[columns].astype(float)
+    return frame.sort_values("case_id", ignore_index=True)
+
+
+def _shares(rows: list[dict]) -> dict:
+    """A judge's verdicts on some answers, as shares of them."""
+    verdicts = [r["verdict"] for r in rows if r["verdict"] is not None]
+    prior = [r["relies_on_prior"] for r in rows if r["relies_on_prior"] is not None]
+    claims = sum(r["claims"] or 0 for r in rows)
+    shares = {key: sum(v == verdict for v in verdicts) / len(verdicts) if verdicts else None
+              for key, verdict in VERDICTS.items()}
+    return {"judged": len(rows), **shares,
+            "prior": sum(prior) / len(prior) if prior else None,
+            "claims_supported": sum(r["supported"] for r in rows) / claims if claims else None}
 
 
 def _db(request: Request) -> Iterator[psycopg.Connection]:
@@ -223,18 +280,12 @@ def create_app(database_url: str | None = None, static_dir: Path | None = None,
         names = list(dict.fromkeys(run))
         _known_runs(conn, names)
         selected = _select(conn, split, per_group, dataset)
-        have = [{r["case_id"] for r in conn.execute(
-            "SELECT case_id FROM predictions WHERE run = %s AND case_id = ANY(%s)",
-            (name, selected))} for name in names]
-        common = sorted(set(selected).intersection(*have))
+        owners = {name: _owners(conn, name, selected) for name in names}
+        common = sorted(set(selected).intersection(*(set(o) for o in owners.values())))
         result: dict[str, Any] = {"selected": len(selected), "cases": len(common)}
         if common:
-            scored = {name: pd.DataFrame(conn.execute(SCORED, (name, common)).fetchall())
-                      for name in names}
-            for frame in scored.values():
-                frame[COST_COLUMNS + ["rank", "rank_fine"]] = frame[
-                    COST_COLUMNS + ["rank", "rank_fine"]].astype(float)
-            result.update(compare(scored))
+            result.update(compare({name: _scored(conn, owners[name], common)
+                                   for name in names}))
         return _clean(result)
 
     @app.get("/api/cases")
@@ -293,20 +344,16 @@ def create_app(database_url: str | None = None, static_dir: Path | None = None,
 
     @app.get("/api/judgments")
     def judgments(conn: Db, run: Runs, judge: str = "judge-sonnet-5-5-medium") -> list[dict]:
-        """A judge's verdicts on each run's judged answers, as shares of them."""
-        rows = conn.execute("""
-            SELECT run, count(*) AS judged,
-                   avg((verdict = 'right_for_right_reasons')::int)::float AS right_sound,
-                   avg((verdict = 'right_for_weak_reasons')::int)::float AS right_weak,
-                   avg((verdict = 'right_for_wrong_reasons')::int)::float AS right_wrong,
-                   avg((verdict = 'wrong_answer')::int)::float AS wrong,
-                   avg(relies_on_prior::int)::float AS prior,
-                   sum((SELECT count(*) FROM jsonb_array_elements(claims) c
-                        WHERE c ->> 'support' = 'supported'))::float
-                     / nullif(sum(jsonb_array_length(claims)), 0) AS claims_supported
-            FROM judgments WHERE run = ANY(%s) AND judge = %s AND error IS NULL
-            GROUP BY run""", (run, judge)).fetchall()
-        return _clean(rows)
+        """A judge's verdicts on each run's judged answers, as shares of them. A joined run's
+        case is judged as the part that answers it was."""
+        summaries = []
+        for name in dict.fromkeys(run):
+            owner = _owners(conn, name)
+            rows = [r for r in conn.execute(JUDGED, (parts(name), judge))
+                    if owner.get(r["case_id"]) == r["run"]]
+            if rows:
+                summaries.append({"run": name, **_shares(rows)})
+        return _clean(summaries)
 
     @app.get("/api/cases/{case_id}/runs/{run_name}")
     def session(conn: Db, case_id: str, run_name: str) -> dict:
@@ -361,9 +408,10 @@ def _select(conn: psycopg.Connection, split: str, per_group: int | None,
 def _known_runs(conn: psycopg.Connection, names: list[str]) -> None:
     if not names:
         raise HTTPException(422, "name at least one run")
+    wanted = list(dict.fromkeys(part for name in names for part in parts(name)))
     known = {r["name"] for r in conn.execute("SELECT name FROM runs WHERE name = ANY(%s)",
-                                             (names,))}
-    missing = [n for n in names if n not in known]
+                                             (wanted,))}
+    missing = [n for n in wanted if n not in known]
     if missing:
         raise HTTPException(404, f"no run {', '.join(missing)}")
 

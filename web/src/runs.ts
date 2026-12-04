@@ -21,6 +21,7 @@ const TOOLS: Record<string, string> = {
 
 /** "Opus 5.5", "Opus 5.5 without runbooks", "Baseline", ... */
 export function runLabel(name: string, params?: Record<string, unknown>): string {
+  if (name.includes("+")) return runLabel(name.split("+")[0], params); // a join, named as A
   if (name === "anomaly") return "Baseline";
   if (name === "anomaly-common") return "Baseline, common metrics";
   if (name.startsWith("live-")) return `${modelName(params, name)} (live)`;
@@ -67,50 +68,64 @@ export interface Preset {
 
 const SUBSET: Selection = { split: "test", perGroup: 1 };
 const OPUS = "agent-opus-5-5-medium-v3";
+const V4 = "agent-opus-5-5-medium-v4";
+
+/** A v3 run joined with its v4 rerun: A+B is A with B's cases over A's, as aiops-eval compare
+ * joins runs. v4's case ids don't name the dataset, and RE3 was rerun with them; v3's RE3
+ * answers had the old ids, which gave the code faults away. */
+export function current(v3: string): string {
+  return `${v3}+${v3.replace("-v3", "-v4")}`;
+}
+
+/** The agent as the README reports it: Opus 5.5, medium effort, RE3 from the v4 rerun. */
+export const CURRENT = current(OPUS);
 
 export const PRESETS: Preset[] = [
   {
     id: "models",
     title: "Models",
-    note: "The same prompt and tools on three models, against the baseline. Test subset: one case per root cause and fault.",
-    runs: [OPUS, "agent-sonnet-5-5-medium-v3", "agent-haiku-5-5-medium-v3", "anomaly"],
+    note: "The same prompt and tools on three models, against the baseline. Test subset: one case per root cause and fault; RE3 from the reruns with public ids. Haiku's rerun covers every dataset, so its row is all rerun.",
+    runs: [CURRENT, current("agent-sonnet-5-5-medium-v3"), "agent-haiku-5-5-medium-v4", "anomaly"],
     selection: SUBSET,
   },
   {
     id: "ablations",
     title: "Ablations",
-    note: "Opus 5.5 with all seven tools, without the runbooks and without the topology.",
-    runs: [OPUS, `${OPUS}-without-search_runbooks`, `${OPUS}-without-get_service_topology`],
-    selection: SUBSET,
+    note: "Opus 5.5 with one kind of tool taken away at a time, on RE2 and RE3 (RE1 has metrics only); RE3 from the reruns with public ids.",
+    runs: [CURRENT, `${V4}-without-detect_anomalies-query_metrics`,
+      current(`${OPUS}-without-query_traces-search_logs`), current(`${OPUS}-without-search_runbooks`),
+      current(`${OPUS}-without-get_service_topology`),
+      `${V4}-without-get_service_topology-search_runbooks`],
+    selection: { ...SUBSET, datasets: ["RE2-OB", "RE2-SS", "RE2-TT", "RE3-OB", "RE3-SS", "RE3-TT"] },
   },
   {
     id: "logs",
     title: "Logs and traces",
-    note: "Opus 5.5 with and without logs and traces, on RE2 and RE3 (RE1 has metrics only).",
-    runs: [OPUS, `${OPUS}-without-query_traces-search_logs`],
+    note: "Opus 5.5 with and without logs and traces, on RE2 and RE3 (RE1 has metrics only); RE3 from the reruns with public ids.",
+    runs: [CURRENT, current(`${OPUS}-without-query_traces-search_logs`)],
     selection: SUBSET,
   },
   {
     id: "case-ids",
     title: "Case ids",
     note: "RE3 with the old case ids, which named the dataset (only RE3 has code faults), and with public ids (v4).",
-    runs: [OPUS, OPUS.replace("v3", "v4"), `${OPUS}-without-query_traces-search_logs`,
-      `${OPUS.replace("v3", "v4")}-without-query_traces-search_logs`],
+    runs: [OPUS, V4, `${OPUS}-without-query_traces-search_logs`,
+      `${V4}-without-query_traces-search_logs`],
     selection: { split: "test", perGroup: 1, datasets: ["RE3-OB", "RE3-SS", "RE3-TT"] },
   },
   {
     id: "versions",
     title: "Versions",
-    note: "The first version of the agent against the current one, on the whole test split.",
-    runs: ["agent-opus-5-5-medium", OPUS, "anomaly"],
+    note: "The first version of the agent against the current one, on the whole test split. The first version's RE3 had the old case ids.",
+    runs: ["agent-opus-5-5-medium", CURRENT, "anomaly"],
     selection: { split: "test", perGroup: null },
   },
 ];
 
-/** The preset's runs that exist. */
+/** The preset's runs that exist (for a join, every part). */
 export function available(preset: Preset, runs: RunInfo[]): string[] {
   const names = new Set(runs.map((r) => r.name));
-  return preset.runs.filter((r) => names.has(r));
+  return preset.runs.filter((r) => r.split("+").every((part) => names.has(part)));
 }
 
 export function paramsOf(runs: RunInfo[], name: string): Record<string, unknown> | undefined {

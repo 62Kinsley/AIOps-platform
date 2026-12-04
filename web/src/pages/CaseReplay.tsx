@@ -8,11 +8,10 @@ import { count, dollars, duration, seconds } from "../format";
 import { isAgent, paramsOf, runLabel, toolName, toolServer } from "../runs";
 import { useApi } from "../useApi";
 
-const PREFERRED = [
-  "agent-opus-5-5-medium-v3",
-  "agent-sonnet-5-5-medium-v3",
-  "agent-haiku-5-5-medium-v3",
-];
+// per model, the current version's answer: v4 (case ids that don't name the dataset) where
+// the case has one, else v3
+const PREFERRED = ["opus", "sonnet", "haiku"].map((model) =>
+  ["v4", "v3"].map((version) => `agent-${model}-5-5-medium-${version}`));
 const MAX_RUNS = 3;
 const STEP_MS = 900;
 
@@ -39,7 +38,9 @@ export function CaseReplay() {
   const agentRuns = (info.data?.runs ?? []).filter(isAgent);
   // ?run=NAME opens the case on that run (a ticket links here so)
   const asked = search.getAll("run").filter((r) => agentRuns.includes(r));
-  const defaults = asked.length ? asked : PREFERRED.filter((r) => agentRuns.includes(r));
+  const defaults = asked.length
+    ? asked
+    : PREFERRED.flatMap((versions) => versions.find((r) => agentRuns.includes(r)) ?? []);
   const chosen = picked ?? (defaults.length ? defaults : agentRuns.slice(0, 1));
   const sessions = useApi(
     () => Promise.all(chosen.map((r) => api.session(caseId, r))),
