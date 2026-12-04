@@ -33,12 +33,20 @@ class Busy(RuntimeError):
     """Another live session is still running."""
 
 
-class LiveSession:
-    """The events of one live session, kept so that a late listener sees them all."""
+def find_case(layout: DataLayout, case_id: str) -> BlindCase:
+    """A case of the blind view, by its full id; KeyError if there is none."""
+    dataset = "-".join(case_id.split("-")[:2])  # RE2-OB-0123abcd -> RE2-OB
+    try:
+        return BlindDataset.open(dataset, layout)[case_id]
+    except (FileNotFoundError, KeyError, ValueError):
+        raise KeyError(f"no case {case_id}") from None
 
-    def __init__(self, case_id: str, model: str, effort: str, run: str):
+
+class EventLog:
+    """Events kept so that a late listener sees them all, streamed as server-sent events."""
+
+    def __init__(self) -> None:
         self.id = uuid.uuid4().hex[:12]
-        self.case_id, self.model, self.effort, self.run = case_id, model, effort, run
         self.events: list[dict] = []
         self.finished = False
         self._changed = threading.Condition()
@@ -64,6 +72,14 @@ class LiveSession:
             sent += len(new)
             if finished and sent >= len(self.events):
                 return
+
+
+class LiveSession(EventLog):
+    """The events of one live session."""
+
+    def __init__(self, case_id: str, model: str, effort: str, run: str):
+        super().__init__()
+        self.case_id, self.model, self.effort, self.run = case_id, model, effort, run
 
     def describe(self) -> dict:
         return {"id": self.id, "case_id": self.case_id, "model": self.model,
@@ -103,11 +119,7 @@ class LiveRunner:
         return session
 
     def _case(self, case_id: str) -> BlindCase:
-        dataset = "-".join(case_id.split("-")[:2])  # RE2-OB-0123abcd -> RE2-OB
-        try:
-            return BlindDataset.open(dataset, self.layout)[case_id]
-        except (FileNotFoundError, KeyError, ValueError):
-            raise KeyError(f"no case {case_id}") from None
+        return find_case(self.layout, case_id)
 
     def _run_dir(self, agent: ClaudeCodeAgent) -> Path:
         """live-<model>-<effort>, or a numbered variant when that one holds other parameters

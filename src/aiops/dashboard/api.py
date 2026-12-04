@@ -4,11 +4,12 @@ Scores are computed by the evaluator's own functions, so they match
 ``aiops-eval compare``. A case's page shows no answer until asked:
 ``/api/cases/{id}`` and a run's steps carry no ground truth, and
 ``/api/cases/{id}/truth`` reveals it. ``/api/live`` runs the agent on one case
-and streams its steps (see :mod:`aiops.dashboard.live`). ``/api/tickets`` holds the
+and streams its steps (see :mod:`aiops.dashboard.live`); ``/api/chat`` holds a
+conversation with it about one incident (see :mod:`aiops.dashboard.chat`). ``/api/tickets`` holds the
 incident tickets opened from the answers (see :mod:`aiops.dashboard.tickets`).
 
 A demo app (``demo=True``, for a public deployment) is read-only: it answers GET
-requests only, its database connections refuse writes, and live sessions and
+requests only, its database connections refuse writes, and live sessions, chats and
 annotations are off. ``/api/config`` tells the front end which it is.
 """
 
@@ -29,6 +30,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from aiops.data.catalog import DataLayout
+from aiops.dashboard.chat import MAX_MESSAGE, Chat, ChatRunner, Closed
 from aiops.dashboard.db import connect
 from aiops.dashboard.live import EFFORTS, MODELS, Busy, LiveRunner
 from aiops.dashboard.tickets import router as tickets_router
@@ -124,6 +126,17 @@ class LiveRequest(BaseModel):
     effort: str = "medium"
 
 
+class ChatStart(BaseModel):
+    case_id: str
+    model: str = MODELS[-1]
+    effort: str = "medium"
+    message: str = Field(min_length=1, max_length=MAX_MESSAGE)
+
+
+class ChatMessage(BaseModel):
+    text: str = Field(min_length=1, max_length=MAX_MESSAGE)
+
+
 class Annotation(BaseModel):
     """A person's reading of one answer, with the judge's rubric."""
     run: str
@@ -154,6 +167,8 @@ def create_app(database_url: str | None = None, static_dir: Path | None = None,
             return await call_next(request)
     live = (LiveRunner(layout, runs_dir or layout.root / "runs", database_url)
             if layout is not None else None)
+    chats = ChatRunner(layout, runs_dir or layout.root / "runs") if layout is not None else None
+    app.state.chats = chats
     # people's annotations of a sample of judged answers (aiops-eval judge --sample)
     notes_dir = (runs_dir or layout.root / "runs") / ANNOTATIONS_DIR if layout is not None else None
     notes_lock = threading.Lock()
@@ -240,6 +255,75 @@ def create_app(database_url: str | None = None, static_dir: Path | None = None,
         if session is None:
             raise HTTPException(404, f"no live session {session_id}")
         return StreamingResponse(session.stream(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache",
+                                          "X-Accel-Buffering": "no"})
+
+    def chat_runner() -> ChatRunner:
+        if chats is None:
+            raise HTTPException(503, "chats are off: serve with a data directory")
+        return chats
+
+    def chat(chat_id: str) -> Chat:
+        found = chat_runner().chats.get(chat_id)
+        if found is None:
+            raise HTTPException(404, f"no chat {chat_id}")
+        return found
+
+    @app.get("/api/chat")
+    def chat_status() -> dict:
+        """Whether chats are on, the models offered, and the chat open now."""
+        current = chats.open_chat() if chats else None
+        return {"enabled": chats is not None, "models": MODELS, "efforts": EFFORTS,
+                "open": current.describe() if current else None}
+
+    @app.get("/api/chat/incidents/{case_id}")
+    def chat_incident(case_id: str) -> dict:
+        """The case as the agent may be told of it, and a first message about it."""
+        try:
+            return chat_runner().incident(case_id)
+        except KeyError as missing:
+            raise HTTPException(404, str(missing.args[0])) from None
+
+    @app.post("/api/chat")
+    def chat_start(request: ChatStart) -> dict:
+        """Open a chat about one case with its first message. It runs on the account's
+        plan; one chat is open at a time."""
+        try:
+            return chat_runner().start(request.case_id, request.model, request.effort,
+                                       request.message).describe()
+        except Busy as busy:
+            raise HTTPException(409, str(busy)) from None
+        except KeyError as missing:
+            raise HTTPException(404, str(missing.args[0])) from None
+        except ValueError as bad:
+            raise HTTPException(422, str(bad)) from None
+        except FileNotFoundError as error:  # no claude CLI
+            raise HTTPException(503, str(error)) from None
+
+    @app.post("/api/chat/{chat_id}/messages")
+    def chat_send(chat_id: str, message: ChatMessage) -> dict:
+        """The engineer's next message; the answer arrives as events."""
+        found = chat(chat_id)
+        try:
+            found.send(message.text)
+        except Busy as busy:
+            raise HTTPException(409, str(busy)) from None
+        except Closed as closed:
+            raise HTTPException(410, str(closed)) from None
+        except ValueError as bad:
+            raise HTTPException(422, str(bad)) from None
+        return found.describe()
+
+    @app.post("/api/chat/{chat_id}/close")
+    def chat_close(chat_id: str) -> dict:
+        found = chat(chat_id)
+        found.close()
+        return found.describe()
+
+    @app.get("/api/chat/{chat_id}/events")
+    def chat_events(chat_id: str) -> StreamingResponse:
+        """The chat's messages, steps and answers as server-sent events, from its start."""
+        return StreamingResponse(chat(chat_id).stream(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache",
                                           "X-Accel-Buffering": "no"})
 

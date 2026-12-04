@@ -224,10 +224,19 @@ class ClaudeCodeAgent:
                                "aiops-knowledge": server(knowledge)}}
 
     def command(self, case: BlindCase, config: Path) -> list[str]:
-        cmd = [self.claude_bin, "-p", self.code.prompt.task(case),
+        return self._command(["-p", self.code.prompt.task(case)], config, self.system,
+                             self.code.prompt.ANSWER_SCHEMA)
+
+    def chat_command(self, config: Path, system: str, schema: dict) -> list[str]:
+        """A session that reads the engineer's messages from stdin as stream-json, one turn
+        each, with the tools and isolation of :meth:`command` (the dashboard's chat)."""
+        return self._command(["-p", "--input-format", "stream-json"], config, system, schema)
+
+    def _command(self, head: list[str], config: Path, system: str, schema: dict) -> list[str]:
+        cmd = [self.claude_bin, *head,
                "--model", self.model,
-               "--system-prompt", self.system,
-               "--json-schema", json.dumps(self.code.prompt.ANSWER_SCHEMA),
+               "--system-prompt", system,
+               "--json-schema", json.dumps(schema),
                "--tools", "", "--restricted",
                "--strict-mcp-config", "--mcp-config", str(config),
                "--allowedTools", *(f"mcp__{server}" for server in SERVERS),

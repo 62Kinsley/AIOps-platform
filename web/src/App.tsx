@@ -6,6 +6,7 @@ import { ConfigContext } from "./config";
 
 import { CaseReplay } from "./pages/CaseReplay";
 import { Cases } from "./pages/Cases";
+import { Chat } from "./pages/Chat";
 import { Live } from "./pages/Live";
 import { Annotate } from "./pages/Annotate";
 import { Overview } from "./pages/Overview";
@@ -53,6 +54,7 @@ export function App() {
             Overview
           </NavLink>
           <NavLink to="/cases">Cases</NavLink>
+          {!demo && <NavLink to="/chat">Chat</NavLink>}
           {!demo && <NavLink to="/live">Live run</NavLink>}
           <NavLink to="/tickets">Tickets</NavLink>
           {!demo && <NavLink to="/annotate">Annotate</NavLink>}
@@ -78,6 +80,7 @@ export function App() {
           <Route path="/" element={<Overview />} />
           <Route path="/cases" element={<Cases />} />
           <Route path="/cases/:caseId" element={<CaseReplay />} />
+          <Route path="/chat" element={demo ? <OffInDemo what="Chatting with the agent" /> : <Chat />} />
           <Route path="/live" element={demo ? <OffInDemo what="Running the agent live" /> : <Live />} />
           <Route path="/tickets" element={<Tickets />} />
           <Route path="/tickets/:id" element={<TicketDetail />} />

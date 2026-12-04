@@ -250,6 +250,40 @@ export type LiveEvent =
   | { type: "step"; step: Step }
   | { type: "done"; error: string | null; run: string; answer: LiveAnswer };
 
+export interface ChatInfo {
+  id: string;
+  case_id: string;
+  public_id: string;
+  system: string;
+  model: string;
+  effort: string;
+  turns: number;
+  busy: boolean;
+  closed: boolean;
+}
+
+export interface ChatStatus {
+  enabled: boolean;
+  models: string[];
+  efforts: string[];
+  open: ChatInfo | null;
+}
+
+/** A case as the agent may be told of it, and a first message about it. */
+export interface ChatIncident {
+  case_id: string;
+  public_id: string;
+  system: string;
+  message: string;
+}
+
+export type ChatEvent =
+  | ({ type: "started" } & ChatInfo)
+  | { type: "user"; turn: number; text: string }
+  | { type: "step"; turn: number; step: Step }
+  | { type: "reply"; turn: number; reply: string; answer: LiveAnswer }
+  | { type: "closed"; error: string | null; note: string | null };
+
 async function post<T>(path: string, body: unknown): Promise<T> {
   return send<T>("POST", path, body);
 }
@@ -393,6 +427,15 @@ export const api = {
   liveStart: (caseId: string, model: string, effort: string) =>
     post<LiveInfo>("/live", { case_id: caseId, model, effort }),
   liveEvents: (id: string) => new EventSource(`/api/live/${encodeURIComponent(id)}/events`),
+  chatStatus: () => get<ChatStatus>("/chat"),
+  chatIncident: (caseId: string) =>
+    get<ChatIncident>(`/chat/incidents/${encodeURIComponent(caseId)}`),
+  chatStart: (caseId: string, model: string, effort: string, message: string) =>
+    post<ChatInfo>("/chat", { case_id: caseId, model, effort, message }),
+  chatSend: (id: string, text: string) =>
+    post<ChatInfo>(`/chat/${encodeURIComponent(id)}/messages`, { text }),
+  chatClose: (id: string) => post<ChatInfo>(`/chat/${encodeURIComponent(id)}/close`, {}),
+  chatEvents: (id: string) => new EventSource(`/api/chat/${encodeURIComponent(id)}/events`),
   tickets: (filters: TicketFilters = {}) =>
     get<{ tickets: TicketSummary[]; counts: Record<TicketStatus, number> }>(
       "/tickets",
