@@ -1538,6 +1538,17 @@ A web dashboard over the runs: React and TypeScript in `web/`, a FastAPI service
   plan's quota, so only one session runs at a time. Haiku costs about half a cent a case.
   The session is recorded as a run, `runs/live-<model>-<effort>/`, and shows up in the
   replay view. A finished session's answer can be opened as a ticket.
+- **Chat:** a conversation with the agent about one incident.
+  - The first message names the incident by its public id. It starts as the evaluation's
+    task, and can be edited.
+  - The agent investigates with the seven tools, then answers: the root cause, the fault
+    type and the evidence, with a reply in plain words. The ground truth can be revealed
+    after the answer.
+  - Follow-up questions ("why not its caller?", "how do we fix it?") are new turns of the
+    same session, so the agent still has the tool outputs it read. It can call the tools
+    again, with a fresh budget for each answer.
+  - `?captions` adds a line that says what is on screen, for a recording without sound.
+  - Details in *Chat sessions* below.
 - **Tickets:** the incident tickets opened from the answers (see [Tickets](#tickets)).
 
 ```bash
@@ -1569,8 +1580,29 @@ it. The case and replay endpoints carry no answer; `/api/cases/{id}/truth` revea
 **API.** `/api/overview`, `/api/runs`, `/api/compare?run=...&split=test&per_group=1`,
 `/api/judgments?run=...`, `/api/cases`, `/api/cases/{id}`, `/api/cases/{id}/truth`, `/api/cases/{id}/runs/{run}`,
 `/api/live`, which starts a session (POST) and streams its events
-(`/api/live/{id}/events`, server-sent events), `/api/tickets` (below), and `/api/config`,
+(`/api/live/{id}/events`, server-sent events), `/api/chat`, which opens a chat (POST),
+takes its messages (`/api/chat/{id}/messages`) and streams its events
+(`/api/chat/{id}/events`), `/api/tickets` (below), and `/api/config`,
 which says whether the server is a read-only demo ([Deploying](#deploying-a-read-only-demo)).
+
+**Chat sessions.** A chat is one `claude -p --input-format stream-json` process
+(`src/aiops/dashboard/chat.py`). The engineer's messages go to its stdin, one turn each.
+- The conversation stays in that process. With `--no-session-persistence`, nothing goes to
+  Claude Code's session store.
+- Its flags are the run's: the seven tools, no built-in ones, `--restricted`, an empty
+  working directory and the tool-call budget. Each turn is checked as a run's session is:
+  its tools, its model and the calls it made. A turn that breaks the isolation ends the
+  chat.
+- The system prompt is the agent's, with one change: it says that this is a conversation
+  and that the engineer may ask follow-ups, where the run's prompt says that nobody will
+  answer.
+- Every answer has the run's answer schema plus `reply`. So each turn restates the
+  current root cause and fault type, and the page shows them when they change.
+- Chats are not scored: the system prompt differs from the evaluated one. Each chat's
+  transcript is kept in `runs/chats/<id>.jsonl`.
+- One chat is open at a time, since chats run on the account's plan. A new chat closes
+  the old one, and an idle chat closes after 15 minutes.
+- An Opus answer takes about 20 seconds, and a follow-up about 10.
 
 ### Tickets
 
@@ -1666,8 +1698,18 @@ existed.
 - tickets surviving a new ingest;
 - the command line.
 
+`tests/test_chat.py` covers chats on a fake `claude` that reads stream-json from stdin:
+- the session's flags and isolation;
+- the first message naming the incident;
+- follow-ups with a budget of their own;
+- the transcript;
+- a turn that breaks the isolation ending the chat;
+- one chat at a time;
+- idle chats closing;
+- chats being off in the demo.
+
 `tests/test_demo.py` covers the read-only demo: every change refused, reads still served,
-live runs and annotations off, a read-only connection refusing writes, and `--demo` from
+live runs, chats and annotations off, a read-only connection refusing writes, and `--demo` from
 the flag or `$AIOPS_DEMO`.
 
 They need a PostgreSQL server where they can create a throwaway database
@@ -1680,7 +1722,8 @@ otherwise. `npm run build` type-checks the front end.
 public deployment:
 - Only GET requests are answered. Every other request gets 403, and the database
   connections start each transaction READ ONLY, so nothing can write.
-- Live runs are off: they would run on the account's plan. Annotations are off too.
+- Live runs and chats are off: they would run on the account's plan. Annotations are off
+  too.
 - The pages hide the controls that would change anything and say it's a demo. The
   Tickets pages say their tickets are examples.
 
