@@ -1,0 +1,14 @@
+# what the image doesn't need: the build copies web/ and src/ only, and installs the
+# front end's packages itself (web/node_modules is a link outside the build context)
+.git
+.github
+.venv*
+**/__pycache__
+**/node_modules
+web/dist
+tests
+benchmarks
+data
+mlruns
+*.md
+!README.md

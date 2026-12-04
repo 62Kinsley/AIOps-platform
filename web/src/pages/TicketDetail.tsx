@@ -13,6 +13,7 @@ import {
   type TicketStep,
 } from "../api";
 import { ago, SeverityLabel, StatusLabel } from "../components/tickets";
+import { useConfig } from "../config";
 import { useApi } from "../useApi";
 import { Answer, ReportCard } from "./CaseReplay";
 
@@ -28,6 +29,7 @@ export function TicketDetail() {
   const loaded = useApi(() => api.ticket(id), `ticket-${id}`);
   const [ticket, setTicket] = useState<Ticket | null>(null);
   const [actor, setActor] = useActor();
+  const { demo } = useConfig();
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState("");
@@ -69,7 +71,8 @@ export function TicketDetail() {
         <p className="note">
           <Link to="/tickets">Tickets</Link> / #{t.id}
         </p>
-        <Title ticket={t} disabled={busy || !canAct} onRename={(title) => change({ title })} />
+        <Title ticket={t} readOnly={demo} disabled={busy || !canAct}
+               onRename={(title) => change({ title })} />
         <div className="case-head">
           <SeverityLabel severity={t.severity} />
           <StatusLabel status={t.status} />
@@ -95,72 +98,80 @@ export function TicketDetail() {
         </div>
       </div>
 
-      <section className="card stack" style={{ marginBottom: 16 }}>
-        <div className="filters" style={{ margin: 0 }}>
-          <label className="field">
-            You
-            <input
-              className="input"
-              value={actor}
-              onChange={(e) => setActor(e.target.value)}
-              placeholder="your name"
-              aria-invalid={!!actor && !canAct}
+      {demo ? (
+        <section className="card note" style={{ marginBottom: 16 }}>
+          An example ticket. It was opened on an agent's real answer, then worked by made-up
+          people to show how a ticket moves: its status, checklist and timeline. Changing it is
+          off in this demo.
+        </section>
+      ) : (
+        <section className="card stack" style={{ marginBottom: 16 }}>
+          <div className="filters" style={{ margin: 0 }}>
+            <label className="field">
+              You
+              <input
+                className="input"
+                value={actor}
+                onChange={(e) => setActor(e.target.value)}
+                placeholder="your name"
+                aria-invalid={!!actor && !canAct}
+              />
+            </label>
+            <label className="field">
+              Severity
+              <select
+                value={t.severity}
+                disabled={busy || !canAct}
+                onChange={(e) => change({ severity: e.target.value as Severity })}
+              >
+                {SEVERITIES.map((s) => (
+                  <option key={s} value={s}>
+                    {s.toUpperCase()}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <Assign
+              current={t.assignee}
+              me={canAct ? actor : null}
+              disabled={busy || !canAct}
+              onAssign={(assignee) => change({ assignee })}
             />
-          </label>
-          <label className="field">
-            Severity
-            <select
-              value={t.severity}
-              disabled={busy || !canAct}
-              onChange={(e) => change({ severity: e.target.value as Severity })}
-            >
-              {SEVERITIES.map((s) => (
-                <option key={s} value={s}>
-                  {s.toUpperCase()}
-                </option>
-              ))}
-            </select>
-          </label>
-          <Assign
-            current={t.assignee}
-            me={canAct ? actor : null}
-            disabled={busy || !canAct}
-            onAssign={(assignee) => change({ assignee })}
+          </div>
+          <textarea
+            className="input"
+            rows={2}
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+            placeholder="A note: it goes with the status change, or posts as a comment. Closing a ticket that wasn't resolved needs one."
+            aria-label="Note"
           />
-        </div>
-        <textarea
-          className="input"
-          rows={2}
-          value={note}
-          onChange={(e) => setNote(e.target.value)}
-          placeholder="A note: it goes with the status change, or posts as a comment. Closing a ticket that wasn't resolved needs one."
-          aria-label="Note"
-        />
-        <div className="replay-controls">
-          {t.next_statuses.map((to) => (
+          <div className="replay-controls">
+            {t.next_statuses.map((to) => (
+              <button
+                key={to}
+                className={`button${to === "resolved" ? " primary" : ""}`}
+                disabled={busy || !canAct}
+                onClick={() => change({ status: to, note: note.trim() || undefined }, () => setNote(""))}
+              >
+                {actionLabel(t.status, to)}
+              </button>
+            ))}
+            <span style={{ flex: 1 }} />
             <button
-              key={to}
-              className={`button${to === "resolved" ? " primary" : ""}`}
-              disabled={busy || !canAct}
-              onClick={() => change({ status: to, note: note.trim() || undefined }, () => setNote(""))}
+              className="button"
+              disabled={busy || !canAct || !note.trim()}
+              onClick={() => act(() => api.comment(t.id, actor, note.trim()), () => setNote(""))}
             >
-              {actionLabel(t.status, to)}
+              Comment
             </button>
-          ))}
-          <span style={{ flex: 1 }} />
-          <button
-            className="button"
-            disabled={busy || !canAct || !note.trim()}
-            onClick={() => act(() => api.comment(t.id, actor, note.trim()), () => setNote(""))}
-          >
-            Comment
-          </button>
-        </div>
-        {!canAct && (
-          <p className="note">Enter your name to change the ticket: every change is recorded with it.</p>
-        )}
-        {error && <p className="bad">{error}</p>}
-      </section>
+          </div>
+          {!canAct && (
+            <p className="note">Enter your name to change the ticket: every change is recorded with it.</p>
+          )}
+          {error && <p className="bad">{error}</p>}
+        </section>
+      )}
 
       <div className="grid-2">
         <div className="stack">
@@ -210,6 +221,7 @@ export function TicketDetail() {
             title="Remediation"
             steps={remediation}
             disabled={busy || !canAct}
+            readOnly={demo}
             onCheck={(s, done) => act(() => api.checkStep(t.id, s.seq, actor, done))}
             onAdd={(text) => act(() => api.addStep(t.id, actor, "remediation", text))}
           />
@@ -217,6 +229,7 @@ export function TicketDetail() {
             title="Verification"
             steps={verification}
             disabled={busy || !canAct}
+            readOnly={demo}
             onCheck={(s, done) => act(() => api.checkStep(t.id, s.seq, actor, done))}
             onAdd={(text) => act(() => api.addStep(t.id, actor, "verification", text))}
           />
@@ -267,24 +280,31 @@ function describe(e: TicketEvent): string {
   }
 }
 
-function Title(props: { ticket: Ticket; disabled: boolean; onRename: (title: string) => void }) {
+function Title(props: {
+  ticket: Ticket;
+  readOnly: boolean;
+  disabled: boolean;
+  onRename: (title: string) => void;
+}) {
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState(props.ticket.title);
   if (!editing) {
     return (
       <h1 style={{ display: "flex", alignItems: "baseline", gap: 12, flexWrap: "wrap" }}>
         #{props.ticket.id} {props.ticket.title}
-        <button
-          className="link-button"
-          style={{ fontSize: 13 }}
-          disabled={props.disabled}
-          onClick={() => {
-            setText(props.ticket.title);
-            setEditing(true);
-          }}
-        >
-          Rename
-        </button>
+        {!props.readOnly && (
+          <button
+            className="link-button"
+            style={{ fontSize: 13 }}
+            disabled={props.disabled}
+            onClick={() => {
+              setText(props.ticket.title);
+              setEditing(true);
+            }}
+          >
+            Rename
+          </button>
+        )}
       </h1>
     );
   }
@@ -347,6 +367,7 @@ function Checklist(props: {
   title: string;
   steps: TicketStep[];
   disabled: boolean;
+  readOnly: boolean;
   onCheck: (step: TicketStep, done: boolean) => void;
   onAdd: (text: string) => void;
 }) {
@@ -364,7 +385,7 @@ function Checklist(props: {
         {props.steps.map((s) => (
           <li key={s.seq} className={s.done ? "done" : ""}>
             <label>
-              <input type="checkbox" checked={s.done} disabled={props.disabled}
+              <input type="checkbox" checked={s.done} disabled={props.disabled || props.readOnly}
                      onChange={(e) => props.onCheck(s, e.target.checked)} />
               <span>
                 <strong>{s.text}</strong> {s.why}
@@ -382,22 +403,24 @@ function Checklist(props: {
           </li>
         ))}
       </ul>
-      <form
-        className="filters"
-        style={{ margin: "10px 0 0" }}
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (text.trim()) props.onAdd(text.trim());
-          setText("");
-        }}
-      >
-        <input className="input" style={{ flex: 1 }} value={text} onChange={(e) => setText(e.target.value)}
-               placeholder={`Add a ${props.title.toLowerCase()} step`} maxLength={1000}
-               aria-label={`New ${props.title.toLowerCase()} step`} />
-        <button className="button" type="submit" disabled={props.disabled || !text.trim()}>
-          Add
-        </button>
-      </form>
+      {!props.readOnly && (
+        <form
+          className="filters"
+          style={{ margin: "10px 0 0" }}
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (text.trim()) props.onAdd(text.trim());
+            setText("");
+          }}
+        >
+          <input className="input" style={{ flex: 1 }} value={text} onChange={(e) => setText(e.target.value)}
+                 placeholder={`Add a ${props.title.toLowerCase()} step`} maxLength={1000}
+                 aria-label={`New ${props.title.toLowerCase()} step`} />
+          <button className="button" type="submit" disabled={props.disabled || !text.trim()}>
+            Add
+          </button>
+        </form>
+      )}
     </section>
   );
 }

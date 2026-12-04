@@ -1,0 +1,14 @@
+# Render Blueprint: the read-only demo, built from the Dockerfile. The database URL is
+# asked for when the Blueprint is created (sync: false), and never kept in the repo.
+services:
+  - type: web
+    name: aiops-dashboard
+    runtime: docker
+    plan: free
+    region: ohio
+    branch: main
+    # /api/config reads no database, so health checks don't keep the database awake
+    healthCheckPath: /api/config
+    envVars:
+      - key: AIOPS_DATABASE_URL
+        sync: false

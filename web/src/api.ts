@@ -369,6 +369,7 @@ export interface TicketChange {
 const ticketPath = (id: number) => `/tickets/${id}`;
 
 export const api = {
+  config: () => get<{ demo: boolean }>("/config"),
   overview: () => get<Overview>("/overview"),
   runs: () => get<RunInfo[]>("/runs"),
   compare: (runs: string[], selection: Selection) =>

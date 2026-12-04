@@ -6,6 +6,7 @@ import { Link, useNavigate } from "react-router-dom";
 
 import { ACTOR, useActor } from "../actor";
 import { api, type Severity, type TicketStatus } from "../api";
+import { useConfig } from "../config";
 import { useApi } from "../useApi";
 
 const SEVERITY: Record<Severity, { mark: string; label: string; className: string }> = {
@@ -56,6 +57,7 @@ export function ago(iso: string, now: number = Date.now()): string {
 /** The ticket of a run's answer to a case: a link to it, or a button that opens one. */
 export function TicketButton({ run, caseId }: { run: string; caseId: string }) {
   const navigate = useNavigate();
+  const { demo } = useConfig();
   const [actor, setActor] = useActor();
   const [asking, setAsking] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -72,6 +74,7 @@ export function TicketButton({ run, caseId }: { run: string; caseId: string }) {
       </span>
     );
   }
+  if (demo) return null; // opening one is a change
   const valid = ACTOR.test(actor);
 
   async function open() {

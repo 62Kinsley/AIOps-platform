@@ -6,6 +6,10 @@ Scores are computed by the evaluator's own functions, so they match
 ``/api/cases/{id}/truth`` reveals it. ``/api/live`` runs the agent on one case
 and streams its steps (see :mod:`aiops.dashboard.live`). ``/api/tickets`` holds the
 incident tickets opened from the answers (see :mod:`aiops.dashboard.tickets`).
+
+A demo app (``demo=True``, for a public deployment) is read-only: it answers GET
+requests only, its database connections refuse writes, and live sessions and
+annotations are off. ``/api/config`` tells the front end which it is.
 """
 
 from __future__ import annotations
@@ -21,7 +25,7 @@ from typing import Annotated, Any
 import pandas as pd
 import psycopg
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from aiops.data.catalog import DataLayout
@@ -50,7 +54,7 @@ WHERE p.run = %s AND p.case_id = ANY(%s)
 
 def _db(request: Request) -> Iterator[psycopg.Connection]:
     """A connection for one request, to the app's database."""
-    with connect(request.app.state.database_url) as conn:
+    with connect(request.app.state.database_url, request.app.state.demo) as conn:
         yield conn
 
 
@@ -74,12 +78,23 @@ class Annotation(BaseModel):
 
 
 def create_app(database_url: str | None = None, static_dir: Path | None = None,
-               layout: DataLayout | None = None, runs_dir: Path | None = None) -> FastAPI:
+               layout: DataLayout | None = None, runs_dir: Path | None = None,
+               demo: bool = False) -> FastAPI:
     """The app. With a data layout it can also run the agent live (``/api/live``),
-    recording those runs under ``runs_dir`` (default: <data dir>/runs)."""
+    recording those runs under ``runs_dir`` (default: <data dir>/runs). A demo app
+    is read-only, and ignores the layout."""
     app = FastAPI(title="AIOps-platform dashboard", docs_url="/api/docs",
                   openapi_url="/api/openapi.json")
     app.state.database_url = database_url
+    app.state.demo = demo
+    if demo:
+        layout = None  # no live sessions (they'd run on the account's plan), no annotations
+
+        @app.middleware("http")
+        async def read_only(request: Request, call_next):
+            if request.method not in ("GET", "HEAD", "OPTIONS"):
+                return JSONResponse({"detail": "this is a read-only demo"}, status_code=403)
+            return await call_next(request)
     live = (LiveRunner(layout, runs_dir or layout.root / "runs", database_url)
             if layout is not None else None)
     # people's annotations of a sample of judged answers (aiops-eval judge --sample)
@@ -170,6 +185,12 @@ def create_app(database_url: str | None = None, static_dir: Path | None = None,
         return StreamingResponse(session.stream(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache",
                                           "X-Accel-Buffering": "no"})
+
+    @app.get("/api/config")
+    def config() -> dict:
+        """What this server allows: a demo is read-only. Reads no database, so a health
+        check here doesn't keep the database awake."""
+        return {"demo": demo}
 
     @app.get("/api/overview")
     def overview(conn: Db) -> dict:

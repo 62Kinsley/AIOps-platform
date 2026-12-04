@@ -3,6 +3,7 @@ import { Link, useSearchParams } from "react-router-dom";
 
 import { api, SEVERITIES, STATUSES, type TicketStatus } from "../api";
 import { ago, SeverityLabel, StatusLabel } from "../components/tickets";
+import { useConfig } from "../config";
 import { useApi } from "../useApi";
 
 // the status filter: the active ones by default
@@ -14,6 +15,7 @@ const VIEWS: { key: string; label: string; statuses: TicketStatus[] }[] = [
 
 export function Tickets() {
   const [search, setSearch] = useSearchParams();
+  const { demo } = useConfig();
   const view = VIEWS.find((v) => v.key === search.get("view")) ?? VIEWS[0];
   const severity = search.get("severity") ?? "";
   const assignee = search.get("assignee"); // "" = unassigned, null = anyone
@@ -48,6 +50,12 @@ export function Tickets() {
           opened, a checklist from its incident report, and a timeline of who did what. Like a
           case's page, a ticket shows what the investigation found, not the ground truth.
         </p>
+        {demo && (
+          <p className="subtitle">
+            The tickets here are examples: opened on the agents' real answers, then worked by
+            made-up people to show how a ticket moves.
+          </p>
+        )}
       </div>
 
       <div className="filters">

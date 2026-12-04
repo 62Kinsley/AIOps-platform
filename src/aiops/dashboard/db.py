@@ -160,9 +160,13 @@ def database_url(url: str | None = None) -> str:
     return url or os.environ.get("AIOPS_DATABASE_URL") or DEFAULT_URL
 
 
-def connect(url: str | None = None) -> psycopg.Connection:
-    """A connection whose rows come back as dicts."""
-    return psycopg.connect(database_url(url), row_factory=dict_row)
+def connect(url: str | None = None, read_only: bool = False) -> psycopg.Connection:
+    """A connection whose rows come back as dicts. A read-only one starts every
+    transaction READ ONLY, so the server refuses any write on it."""
+    conn = psycopg.connect(database_url(url), row_factory=dict_row)
+    if read_only:
+        conn.read_only = True  # BEGIN READ ONLY
+    return conn
 
 
 def create_schema(conn: psycopg.Connection) -> None:

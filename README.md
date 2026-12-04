@@ -1566,7 +1566,8 @@ it. The case and replay endpoints carry no answer; `/api/cases/{id}/truth` revea
 **API.** `/api/overview`, `/api/runs`, `/api/compare?run=...&split=test&per_group=1`,
 `/api/cases`, `/api/cases/{id}`, `/api/cases/{id}/truth`, `/api/cases/{id}/runs/{run}`,
 `/api/live`, which starts a session (POST) and streams its events
-(`/api/live/{id}/events`, server-sent events), and `/api/tickets` (below).
+(`/api/live/{id}/events`, server-sent events), `/api/tickets` (below), and `/api/config`,
+which says whether the server is a read-only demo ([Deploying](#deploying-a-read-only-demo)).
 
 ### Tickets
 
@@ -1662,9 +1663,58 @@ existed.
 - tickets surviving a new ingest;
 - the command line.
 
-It needs a PostgreSQL server where it can create a throwaway database
-(`$AIOPS_TEST_DATABASE_URL`, default `postgresql://localhost/postgres`), and skips
+`tests/test_demo.py` covers the read-only demo: every change refused, reads still served,
+live runs and annotations off, a read-only connection refusing writes, and `--demo` from
+the flag or `$AIOPS_DEMO`.
+
+They need a PostgreSQL server where they can create a throwaway database
+(`$AIOPS_TEST_DATABASE_URL`, default `postgresql://localhost/postgres`), and skip
 otherwise. `npm run build` type-checks the front end.
+
+### Deploying a read-only demo
+
+`aiops-dashboard serve --demo` (or `AIOPS_DEMO=1`) serves the dashboard read-only, for a
+public deployment:
+- Only GET requests are answered. Every other request gets 403, and the database
+  connections start each transaction READ ONLY, so nothing can write.
+- Live runs are off: they would run on the account's plan. Annotations are off too.
+- The pages hide the controls that would change anything and say it's a demo. The
+  Tickets pages say their tickets are examples.
+
+The pages read only the database, so a demo needs no benchmark data: one image and a
+PostgreSQL database. The `Dockerfile` builds the front end with Node, then serves it with
+the FastAPI app. The image starts in demo mode and listens on `$PORT` (default 8000):
+
+```bash
+docker build -t aiops-dashboard .
+docker run --rm -p 8080:8000 \
+  -e AIOPS_DATABASE_URL="postgresql://$(whoami)@host.docker.internal/aiops" aiops-dashboard
+```
+
+**Hosting.** One free setup: a [Neon](https://neon.tech) database (Postgres 17) and a
+[Render](https://render.com) web service, both in US East (Ohio):
+
+1. **Load the database.** Create a Neon project and copy its direct connection string
+   (the host without `-pooler`). It holds a password: keep it out of the repo. Then copy
+   the local database into it:
+
+   ```bash
+   export LC_ALL=en_US.UTF-8 NEON_URL='postgresql://...neon.tech/neondb?sslmode=require'
+   pg_dump -Fc --no-owner --no-acl -d aiops -f ~/aiops-data/aiops.dump
+   pg_restore --no-owner --no-acl -d "$NEON_URL" ~/aiops-data/aiops.dump
+   psql "$NEON_URL" -Atc "SELECT count(*) FROM runs"    # as many runs as locally
+   ```
+
+   About 240 MB, most of it the replays' steps. To update it later, ingest locally, dump
+   again, and restore with `--clean --if-exists`.
+2. **Deploy.** In Render, create a Blueprint from this repository: `render.yaml` defines
+   the service (Docker, free plan, health checks on `/api/config`). Enter the Neon
+   connection string as `AIOPS_DATABASE_URL` when asked. Each push to `main` deploys
+   again.
+
+The health check reads no database, so the database can sleep between visits. A free
+Render service also sleeps after 15 idle minutes, and the first visit after that waits
+about a minute for it to start.
 
 ## Troubleshooting
 
